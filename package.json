@@ -6,10 +6,12 @@
   "author": "BookOS",
   "private": true,
   "scripts": {
+    "postinstall": "node scripts/patch-icon.js",
+    "patch-icon": "node scripts/patch-icon.js",
     "start": "electron .",
     "dev": "electron .",
-    "build": "electron-builder --win nsis",
-    "dist": "electron-builder --win nsis"
+    "build": "node scripts/patch-icon.js && electron-builder --win nsis",
+    "dist": "node scripts/patch-icon.js && electron-builder --win nsis"
   },
   "devDependencies": {
     "electron": "^33.2.1",
