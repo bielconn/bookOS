@@ -123,7 +123,7 @@ body:has(#grid.flow){background:#0b1220}body:has(#grid.flow) main{padding:0}body
 </style><aside><button class="purple" onclick="home()">▣</button><button onclick="home()" title="Biblioteca">⌂</button><button onclick="document.getElementById('files').click()" title="Importar">＋</button></aside><main><div id="status"></div><div id="toast-container"></div><div id="app"></div><input id="files" type="file" accept="application/pdf,.pdf,.epub" multiple hidden><input id="folder" type="file" webkitdirectory multiple hidden></main><script src="vendor/pdf-lib.min.js"></script>
 <script src="vendor/pdf.min.js"></script>
 <script src="bookos_bridge.js"></script>
-<script src="bookos-updater.js"></script><script>
+<script>
 function showToast(msg, type = 'success', duration = 3200) {
     const container = document.getElementById('toast-container');
     if (!container) return;
