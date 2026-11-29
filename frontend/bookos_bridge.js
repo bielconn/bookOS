@@ -201,6 +201,13 @@ async function nativeScanAndSync(folderPath) {
             }
         }
         
+        // Garantir que todos os livros sem capa tenham capa gerada
+        for (const b of books) {
+            if (!b.cover && b.path) {
+                generateCoverSilently(b);
+            }
+        }
+
         appConfig.library_folder = folderPath;
         await nativeSaveConfig();
         home();
@@ -213,6 +220,77 @@ async function nativeScanAndSync(folderPath) {
     } catch (e) {
         error(e);
     }
+}
+
+async function extractEpubCoverBytes(rawBytes) {
+    if (!window.JSZip) {
+        await new Promise((resolve, reject) => {
+            const s = document.createElement('script');
+            s.src = 'vendor/jszip.min.js';
+            s.onload = resolve;
+            s.onerror = () => reject(new Error('JSZip indisponível'));
+            document.head.append(s);
+        });
+    }
+    const zip = await window.JSZip.loadAsync(rawBytes);
+
+    let opfPath = '';
+    const container = await zip.file('META-INF/container.xml')?.async('text');
+    if (container) {
+        const m = container.match(/full-path=["']([^"']+)["']/i);
+        if (m) opfPath = m[1];
+    }
+    const opfDir = opfPath.includes('/') ? opfPath.substring(0, opfPath.lastIndexOf('/') + 1) : '';
+    const opf = opfPath ? await zip.file(opfPath)?.async('text') : null;
+
+    let coverHref = null;
+    if (opf) {
+        let m = opf.match(/<item[^>]+properties=["'][^"']*cover-image[^"']*["'][^>]+href=["']([^"']+)["']/i) ||
+                opf.match(/<item[^>]+href=["']([^"']+)["'][^>]+properties=["'][^"']*cover-image[^"']*["']/i);
+        if (m) coverHref = m[1];
+
+        if (!coverHref) {
+            const metaCover = opf.match(/<meta[^>]+name=["']cover["'][^>]+content=["']([^"']+)["']/i) ||
+                             opf.match(/<meta[^>]+content=["']([^"']+)["'][^>]+name=["']cover["']/i);
+            if (metaCover) {
+                const coverId = metaCover[1];
+                const itemM = opf.match(new RegExp('<item[^>]+id=["\']' + coverId + '["\'][^>]+href=["\']([^"\']+)["\']', 'i')) ||
+                              opf.match(new RegExp('<item[^>]+href=["\']([^"\']+)["\'][^>]+id=["\']' + coverId + '["\']', 'i'));
+                if (itemM) coverHref = itemM[1];
+            }
+        }
+
+        if (!coverHref) {
+            const itemM = opf.match(/<item[^>]+id=["'](?:cover|cover-image|capa)["'][^>]+href=["']([^"']+)["']/i) ||
+                          opf.match(/<item[^>]+href=["']([^"']+)["'][^>]+id=["'](?:cover|cover-image|capa)["']/i);
+            if (itemM) coverHref = itemM[1];
+        }
+
+        if (!coverHref) {
+            const itemM = opf.match(/<item[^>]+href=["']([^"']*(?:cover|capa)[^"']*.(?:jpe?g|png|webp))["']/i);
+            if (itemM) coverHref = itemM[1];
+        }
+    }
+
+    let finalZipPath = coverHref ? (coverHref.startsWith('/') ? coverHref.slice(1) : opfDir + coverHref) : null;
+    if (finalZipPath) {
+        finalZipPath = decodeURIComponent(finalZipPath);
+    }
+
+    if (!finalZipPath || !zip.file(finalZipPath)) {
+        const fileNames = Object.keys(zip.files);
+        const candidate = fileNames.find(n => /(?:^|/)(?:cover|capa).(?:jpe?g|png|webp)$/i.test(n)) ||
+                          fileNames.find(n => /.(?:jpe?g|png|webp)$/i.test(n));
+        if (candidate) finalZipPath = candidate;
+    }
+
+    if (finalZipPath && zip.file(finalZipPath)) {
+        const b64 = await zip.file(finalZipPath).async('base64');
+        const ext = finalZipPath.split('.').pop().toLowerCase();
+        const mime = ext === 'png' ? 'image/png' : (ext === 'webp' ? 'image/webp' : 'image/jpeg');
+        return 'data:' + mime + ';base64,' + b64;
+    }
+    return null;
 }
 
 async function generateCoverSilently(b) {
@@ -236,25 +314,38 @@ async function generateCoverSilently(b) {
             await doc.destroy();
             await nativeSaveConfig();
             grid(document.getElementById('search')?.value || '');
-        } else if (b.format === 'epub' && window.ePub) {
+        } else if (b.format === 'epub') {
             const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
-            const book = ePub(rawBytes.buffer);
-            await book.ready;
-            b.total = book.spine.length;
-            try { b.author = (await book.loaded.metadata).creator || ''; } catch {}
-            const cover = await book.coverUrl();
-            if (cover) {
-                const blob = await (await fetch(cover)).blob();
-                b.cover = await new Promise((r, j) => {
-                    const fr = new FileReader();
-                    fr.onload = () => r(fr.result);
-                    fr.onerror = j;
-                    fr.readAsDataURL(blob);
-                });
+            let coverDataUrl = await extractEpubCoverBytes(new Uint8Array(rawBytes));
+            
+            if (window.ePub) {
+                try {
+                    const book = ePub(new Uint8Array(rawBytes).buffer);
+                    await book.ready;
+                    b.total = book.spine.length;
+                    try { b.author = (await book.loaded.metadata).creator || ''; } catch {}
+                    if (!coverDataUrl) {
+                        const cover = await book.coverUrl();
+                        if (cover) {
+                            const blob = await (await fetch(cover)).blob();
+                            coverDataUrl = await new Promise((r, j) => {
+                                const fr = new FileReader();
+                                fr.onload = () => r(fr.result);
+                                fr.onerror = j;
+                                fr.readAsDataURL(blob);
+                            });
+                        }
+                    }
+                    book.destroy();
+                } catch (errEp) {
+                    console.warn('Erro ao carregar epub.js para metadados:', errEp);
+                }
             }
-            book.destroy();
-            await nativeSaveConfig();
-            grid(document.getElementById('search')?.value || '');
+            if (coverDataUrl) {
+                b.cover = coverDataUrl;
+                await nativeSaveConfig();
+                grid(document.getElementById('search')?.value || '');
+            }
         }
     } catch (e) {
         console.warn('Capa não gerada para', b.title, e);
