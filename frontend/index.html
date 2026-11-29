@@ -224,12 +224,14 @@ function closeMenu(){if(menu){menu.remove();menu=null}}
 let activeFocusSheet = null;
 function clearAllFocus(){
     if (activeFocusSheet) {
-        activeFocusSheet.clearFocus?.();
+        try { activeFocusSheet.clearFocus?.(); } catch {}
         activeFocusSheet = null;
     }
 }
 document.addEventListener('pointermove', e => {
-    if (activeFocusSheet && e.target.closest('.sheet') !== activeFocusSheet) {
+    if (!activeFocusSheet) return;
+    const currentTargetSheet = e.target?.closest?.('.sheet');
+    if (currentTargetSheet !== activeFocusSheet) {
         clearAllFocus();
     }
 }, true);
@@ -266,10 +268,9 @@ function setupFocus(sheet,source,layer){
     }
 
     let rows = null;
-    let last = null, strip = null, focusFrame = 0, focusEvent;
+    let last = null, strip = null;
     
     function clear() {
-        cancelAnimationFrame(focusFrame); focusFrame=0; focusEvent=null;
         if (strip) strip.hidden = true;
         last = null;
         if (activeFocusSheet === sheet) activeFocusSheet = null;
@@ -282,6 +283,14 @@ function setupFocus(sheet,source,layer){
             clear();
             return;
         }
+
+        // Validação estrita: se o ponteiro não estiver sobre esta folha exata, desativa
+        const sheetUnderPointer = document.elementFromPoint(e.clientX, e.clientY)?.closest?.('.sheet');
+        if (sheetUnderPointer !== sheet) {
+            clear();
+            return;
+        }
+
         if (!rows) rows = buildRows();
         if (!rows.length) {
             clear();
@@ -292,29 +301,27 @@ function setupFocus(sheet,source,layer){
         const x = e.clientX - b.left;
         const y = e.clientY - b.top;
 
-        // Detecção rigorosa nos limites reais de cada linha (X e Y) sem seleção automática da linha mais próxima
+        // Detecção rigorosa nos limites reais de cada linha (X e Y) sem extrapolação para outras páginas
         let row = null;
         for (const r of rows) {
-            // Limites estritos: cursor precisa estar sobre o texto real da linha (margem mínima de 2px para gaps entre letras)
             if (y >= r.y && y <= (r.y + r.h) && x >= (r.x - 2) && x <= (r.right + 2)) {
                 row = r;
                 break;
             }
         }
 
-        // Se o cursor estiver no espaço vazio, margem ou entre linhas, limpa imediatamente
+        // Se o cursor estiver fora de texto real (margens, espaçador entre páginas, etc.), limpa imediatamente
         if (!row) {
             clear();
             return;
         }
 
-        if (row === last) return;
+        if (row === last && activeFocusSheet === sheet) return;
 
-        // Garantir que apenas uma única linha em todo o documento permaneça ativa
+        // Regra de Ouro: Desativa imediatamente qualquer outra folha que esteja com linha focada
         if (activeFocusSheet && activeFocusSheet !== sheet) {
-            activeFocusSheet.clearFocus?.();
+            try { activeFocusSheet.clearFocus?.(); } catch {}
         }
-        clear();
 
         const k = source.width / b.width;
         const l = source.height / b.height;
@@ -331,7 +338,10 @@ function setupFocus(sheet,source,layer){
         const yy = Math.max(0, Math.floor(top * l));
         const ww = Math.min(source.width - xx, Math.ceil(row.right * k) - xx);
         const hh = Math.min(source.height - yy, Math.ceil(bottom * l) - yy);
-        if (ww < 1 || hh < 1) return;
+        if (ww < 1 || hh < 1) {
+            clear();
+            return;
+        }
 
         if (!strip) {
             strip = document.createElement('canvas');
@@ -370,17 +380,10 @@ function setupFocus(sheet,source,layer){
     }
 
     sheet.onpointermove = e => {
-        focusEvent = e;
-        if (!focusFrame) focusFrame = requestAnimationFrame(() => {
-            focusFrame = 0;
-            if (sheet.isConnected && focusEvent && document.elementFromPoint(focusEvent.clientX,focusEvent.clientY)?.closest('.sheet')===sheet) runFocus(focusEvent); else clear();
-        });
+        runFocus(e);
     };
 
     sheet.onpointerleave = () => {
-        cancelAnimationFrame(focusFrame);
-        focusFrame = 0;
-        focusEvent = null;
         clear();
     };
 }
