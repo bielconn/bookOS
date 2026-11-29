@@ -1,0 +1,56 @@
+name: BookOS Windows build
+on:
+  push:
+    branches: [executavel_v1, main]
+    paths:
+      - 'frontend/**'
+      - 'electron/**'
+      - 'package.json'
+      - '.github/workflows/windows-build.yml'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: 'Publicar release no repositório de atualizações'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: bookos-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      BOOKOS_VERSION: 0.3.${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Define unique version for this build
+        shell: pwsh
+        run: |
+          node -e "const fs=require('fs');const p='package.json';const c=JSON.parse(fs.readFileSync(p,'utf8'));c.version=process.env.BOOKOS_VERSION;fs.writeFileSync(p,JSON.stringify(c,null,2));"
+          Write-Host "Building BookOS v$env:BOOKOS_VERSION"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Windows installer & portable
+        run: npx electron-builder --win nsis portable --publish never
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BookOS-Windows-v${{ env.BOOKOS_VERSION }}
+          path: |
+            dist/*Setup*.exe
+            dist/*0.3*.exe
+          if-no-files-found: error

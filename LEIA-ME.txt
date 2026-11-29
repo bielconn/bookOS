@@ -1,0 +1,21 @@
+# BOOKOS DESKTOP — ELECTRON + NODE.JS
+
+Aplicativo de leitura e gerenciamento de livros (PDF e EPUB) construído com Electron e Node.js.
+
+## Execução em Desenvolvimento
+```bash
+npm start
+```
+
+## Geração do Instalador Windows
+```bash
+npm run build
+```
+O instalador NSIS (`BookOS Setup 0.3.0.exe`) e a versão portátil (`BookOS 0.3.0.exe`) serão gerados na pasta `dist/`.
+
+## Funcionalidades Principais
+- Leitor PDF com PDF.js e Leitor EPUB com epub.js.
+- Salvamento direto de anotações no arquivo original autorizado.
+- Linha vermelha de leitura de alto desempenho (sem travar CPU/GPU).
+- Detecção e sincronização automática da pasta de livros.
+- Sistema integrado de verificação e atualização automática.

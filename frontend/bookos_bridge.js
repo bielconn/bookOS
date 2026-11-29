@@ -1,0 +1,510 @@
+// BookOS Native Tauri Bridge v0.1.1
+const isElectron = !!(window.bookOSApi && typeof window.bookOSApi.invoke === 'function');
+async function universalInvoke(cmd, args = {}) {
+    if (isElectron) return await window.bookOSApi.invoke(cmd, args);
+    throw new Error('Runtime nativo Electron indisponível.');
+}
+const tauriInvoke = universalInvoke;
+const isTauri = isElectron;
+
+window.isTauri = isTauri;
+window.isElectron = isElectron;
+window.universalInvoke = universalInvoke;
+window.tauriInvoke = tauriInvoke;
+console.log('BookOS Desktop native mode:', isTauri);
+
+let appConfig = {
+    library_folder: null,
+    books: []
+};
+
+async function nativeInit() {
+    if (!isTauri) return false;
+    try {
+        const loaded = await tauriInvoke('load_app_data');
+        if (loaded && typeof loaded === 'object') {
+            appConfig = loaded;
+            if (Array.isArray(loaded.books) && loaded.books.length > 0) {
+                // Preencher lista de livros caso a memória do IndexedDB esteja vazia ou incompleta
+                if (books.length === 0) {
+                    books = loaded.books;
+                } else {
+                    // Mesclar metadados nativos com livros já em memória
+                    for (const lb of loaded.books) {
+                        const existing = books.find(b => b.id === lb.id || (lb.path && b.path === lb.path));
+                        if (existing) {
+                            if (lb.path && !existing.path) existing.path = lb.path;
+                            if (lb.size && !existing.size) existing.size = lb.size;
+                            if (lb.lastModified) existing.lastModified = lb.lastModified;
+                            if (lb.highlights?.length && !existing.highlights?.length) existing.highlights = lb.highlights;
+                            if (lb.notes?.length && !existing.notes?.length) existing.notes = lb.notes;
+                            if (lb.marks?.length && !existing.marks?.length) existing.marks = lb.marks;
+                        } else {
+                            books.push(lb);
+                        }
+                    }
+                }
+                for (const b of books) {
+                    hydrateBook(b);
+                }
+            }
+        }
+        
+        // Pasta padrão prioritária do AGENTS.md
+        if (!appConfig.library_folder) {
+            const defFolder = await tauriInvoke('get_default_books_folder');
+            if (defFolder) {
+                appConfig.library_folder = defFolder;
+                await nativeSaveConfig();
+            }
+        }
+        
+        // Se temos pasta vinculada, escanear silenciosamente e associar livros existentes
+        if (appConfig.library_folder) {
+            await nativeScanAndSync(appConfig.library_folder);
+        } else {
+            // Tenta associar livros antigos mesmo sem pasta salva usando pasta padrão
+            const defFolder = await tauriInvoke('get_default_books_folder');
+            if (defFolder) {
+                appConfig.library_folder = defFolder;
+                await nativeScanAndSync(defFolder);
+            }
+        }
+        return true;
+    } catch (e) {
+        console.error('Erro na inicialização nativa:', e);
+        return false;
+    }
+}
+
+function hydrateBook(b) {
+    if (!b.highlights) b.highlights = [];
+    if (!b.notes) b.notes = [];
+    if (!b.marks) b.marks = [];
+    if (!b.epMarks) b.epMarks = [];
+    
+    if (!b.path) return;
+    // Objeto mock de File/Blob para satisfazer as chamadas existentes do index.html (ex: arrayBuffer())
+    b.pdf = {
+        name: b.title + (b.format === 'epub' ? '.epub' : '.pdf'),
+        size: b.size || 0,
+        lastModified: b.lastModified || Date.now(),
+        arrayBuffer: async () => {
+            if (isTauri && b.path) {
+                try {
+                    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+                    return new Uint8Array(rawBytes).buffer;
+                } catch (e) {
+                    console.warn('Falha ao ler arquivo nativo no caminho', b.path, e);
+                }
+            }
+            if (b.pdf && typeof b.pdf.slice === 'function') {
+                return await new Response(b.pdf).arrayBuffer();
+            }
+            throw new Error('Arquivo de livro indisponível.');
+        }
+    };
+}
+
+async function nativeSaveConfig() {
+    if (!isTauri) return;
+    try {
+        const payload = {
+            library_folder: appConfig.library_folder,
+            books: books.map(b => ({
+                id: b.id,
+                title: b.title,
+                path: b.path,
+                format: b.format,
+                size: b.size,
+                lastModified: b.lastModified,
+                sourceKey: b.sourceKey,
+                page: b.page,
+                total: b.total,
+                author: b.author,
+                cover: b.cover,
+                zoomV13: b.zoomV13,
+                readZoom: b.readZoom,
+                readStrength: b.readStrength,
+                readFocus: b.readFocus,
+                readImmersive: b.readImmersive,
+                exportVersion: b.exportVersion,
+                highlights: b.highlights || [],
+                notes: b.notes || [],
+                marks: b.marks || [],
+                cfi: b.cfi,
+                epFont: b.epFont,
+                epMarks: b.epMarks || []
+            }))
+        };
+        await tauriInvoke('save_app_data', { data: payload });
+    } catch (e) {
+        console.warn('Erro ao salvar AppData nativo:', e);
+    }
+}
+
+async function nativeScanAndSync(folderPath) {
+    try {
+        status.textContent = 'Verificando pasta de livros...';
+        const files = await tauriInvoke('scan_folder', { folderPath });
+        let added = 0;
+        let linked = 0;
+
+        const normalize = s => String(s || '').normalize('NFC').trim().toLowerCase().replace(/\.(pdf|epub)$/i, '');
+        
+        // 1. Tentar associar livros já existentes no BookOS aos arquivos da pasta física
+        for (const b of books) {
+            if (!b.path) {
+                const bTitle = normalize(b.pdf?.name || b.title);
+                const matches = files.filter(f => f.format === b.format && normalize(f.name) === bTitle);
+                const match = matches.length===1 ? matches[0] : null;
+                if (match) {
+                    b.path = match.path;
+                    b.size = match.size;
+                    b.lastModified = match.last_modified;
+                    hydrateBook(b);
+                    linked++;
+                }
+            }
+        }
+
+        // 2. Adicionar novos livros encontrados que ainda não estão na coleção
+        for (const f of files) {
+            const fNorm = normalize(f.name);
+            let existing = books.find(b => b.path === f.path || (b.format === f.format && normalize(b.pdf?.name || b.title) === fNorm));
+            if (!existing) {
+                const newBook = {
+                    id: 'book_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
+                    title: f.name.replace(/\.(pdf|epub)$/i, ''),
+                    format: f.format,
+                    path: f.path,
+                    size: f.size,
+                    lastModified: f.last_modified,
+                    sourceKey: f.path + '|' + f.size + '|' + f.last_modified,
+                    page: 1,
+                    total: 1,
+                    notes: [],
+                    marks: [],
+                    highlights: [],
+                    epMarks: []
+                };
+                hydrateBook(newBook);
+                books.push(newBook);
+                added++;
+                generateCoverSilently(newBook);
+            } else if (!existing.path && files.filter(x=>x.format===f.format && normalize(x.name)===fNorm).length===1) {
+                existing.path = f.path;
+                existing.size = f.size;
+                existing.lastModified = f.last_modified;
+                hydrateBook(existing);
+                linked++;
+            }
+        }
+        
+        appConfig.library_folder = folderPath;
+        await nativeSaveConfig();
+        home();
+        if (added > 0 || linked > 0) {
+            status.textContent = `${added} novos livros, ${linked} livros vinculados à pasta.`;
+            setTimeout(() => { if (status.textContent.includes('livros')) status.textContent = ''; }, 3000);
+        } else {
+            status.textContent = '';
+        }
+    } catch (e) {
+        error(e);
+    }
+}
+
+async function generateCoverSilently(b) {
+    if (b.cover) return;
+    try {
+        if (b.format === 'pdf' && window.pdfjsLib) {
+            const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+            const doc = await pdfjsLib.getDocument({
+                data: new Uint8Array(rawBytes),
+                isEvalSupported: false
+            }).promise;
+            b.total = doc.numPages;
+            try { b.author = (await doc.getMetadata()).info?.Author || ''; } catch {}
+            const p = await doc.getPage(1);
+            const v = p.getViewport({ scale: Math.min(2, 640 / p.getViewport({ scale: 1 }).width, 900 / p.getViewport({ scale: 1 }).height) });
+            const c = document.createElement('canvas');
+            c.width = v.width;
+            c.height = v.height;
+            await p.render({ canvasContext: c.getContext('2d'), viewport: v }).promise;
+            b.cover = c.toDataURL('image/jpeg', 0.92);
+            await doc.destroy();
+            await nativeSaveConfig();
+            grid(document.getElementById('search')?.value || '');
+        } else if (b.format === 'epub' && window.ePub) {
+            const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+            const book = ePub(rawBytes.buffer);
+            await book.ready;
+            b.total = book.spine.length;
+            try { b.author = (await book.loaded.metadata).creator || ''; } catch {}
+            const cover = await book.coverUrl();
+            if (cover) {
+                const blob = await (await fetch(cover)).blob();
+                b.cover = await new Promise((r, j) => {
+                    const fr = new FileReader();
+                    fr.onload = () => r(fr.result);
+                    fr.onerror = j;
+                    fr.readAsDataURL(blob);
+                });
+            }
+            book.destroy();
+            await nativeSaveConfig();
+            grid(document.getElementById('search')?.value || '');
+        }
+    } catch (e) {
+        console.warn('Capa não gerada para', b.title, e);
+    }
+}
+
+// Resolução inteligente e resiliente do caminho do PDF original
+async function nativeResolveOriginal(b) {
+    if (b.path) return b.path;
+    
+    const folder = appConfig.library_folder || await tauriInvoke('get_default_books_folder');
+    if (!folder) throw new Error('Vincule a pasta dos PDFs na biblioteca.');
+    
+    const files = await tauriInvoke('scan_folder', { folderPath: folder });
+    const normalize = s => String(s || '').normalize('NFC').trim().toLowerCase().replace(/\.pdf$/i, '');
+    const targetTitle = normalize(b.pdf?.name || b.title);
+    
+    // 1. Busca por correspondência exata de título
+    let candidates = files.filter(f => f.format === 'pdf' && normalize(f.name) === targetTitle);
+    
+    if (candidates.length !== 1) throw new Error('PDF original não identificado de forma única: '+b.title);
+    const f = candidates[0];
+    if (b.pdf instanceof Blob) {
+      const old=new Uint8Array(await b.pdf.arrayBuffer());
+      const disk=new Uint8Array(await tauriInvoke('read_binary_file',{filePath:f.path}));
+      if(old.length!==disk.length||!old.every((v,i)=>v===disk[i])) throw new Error('O PDF em disco difere da cópia local; não foi sobrescrito.');
+    }
+    b.path = f.path;
+    b.size = f.size;
+    b.lastModified = f.last_modified;
+    appConfig.library_folder = folder;
+    hydrateBook(b);
+    await nativeSaveConfig();
+    return b.path;
+}
+
+// Salvar anotações nativas bidirecionais diretamente no PDF (Ctrl + S)
+async function nativeSavePDFAnnotations(b, exportCopy=false) {
+    if (!b || b.format !== 'pdf') throw new Error('Livro inválido ou formato não é PDF.');
+    if (!b.path) await nativeResolveOriginal(b);
+    
+    status.textContent = 'Gravando anotações no arquivo original...';
+    
+    if (!window.PDFLib) {
+        await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'vendor/pdf-lib.min.js';
+            script.onload = resolve;
+            script.onerror = () => reject(new Error('Exportador PDF indisponível.'));
+            document.head.append(script);
+        });
+    }
+
+    const { PDFDocument, PDFName, PDFString, PDFArray, PDFDict, PDFHexString } = window.PDFLib;
+    
+    // Ler os bytes mais recentes do arquivo original no disco
+    const before = await tauriInvoke('get_file_metadata',{filePath:b.path});
+    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+    const doc = await PDFDocument.load(new Uint8Array(rawBytes));
+    const pages = doc.getPages();
+    
+    // Prefixo único estável para identificação bidirecional
+    const PREFIX = 'BookOS-';
+    function generateAnnotId(kind, index, page) {
+        return `${PREFIX}P${page}-${kind}-${index}`;
+    }
+
+    // Processar anotações página a página
+    for (let pIdx = 0; pIdx < pages.length; pIdx++) {
+        const pageNum = pIdx + 1;
+        const page = pages[pIdx];
+        const annotsRef = page.node.lookup(PDFName.of('Annots'));
+        
+        // Preservar anotações externas criadas no PDF-XChange, Adobe Acrobat, etc.
+        let preserved = [];
+        if (annotsRef instanceof PDFArray) {
+            for (let i = 0; i < annotsRef.size(); i++) {
+                const annotObj = annotsRef.lookup(i);
+                if (annotObj instanceof PDFDict) {
+                    const nmObj = annotObj.lookup(PDFName.of('NM'));
+                    const nm = nmObj instanceof PDFString || nmObj instanceof PDFHexString ? nmObj.decodeText() : '';
+                    if (!nm.startsWith(PREFIX)) {
+                        preserved.push(annotsRef.get(i));
+                    }
+                } else {
+                    preserved.push(annotsRef.get(i));
+                }
+            }
+        }
+
+        const newAnnots = doc.context.obj(preserved);
+
+        // 1. Inserir Destaques (Highlights) do BookOS nesta página com QuadPoints no padrão PDF 1.7 / PDF-XChange
+        const pageHighlights = (b.highlights || []).filter(h => h.page === pageNum);
+        for (let hIdx = 0; hIdx < pageHighlights.length; hIdx++) {
+            const h = pageHighlights[hIdx];
+            const vp = (await pdfDoc.getPage(pageNum)).getViewport({ scale: 1 });
+            const col = (h.color || '#ffff00').replace('#', '');
+            const rgb = [0, 2, 4].map(i => parseInt(col.slice(i, i + 2), 16) / 255);
+            
+            for (const r of h.rects) {
+                // Pontos nos 4 cantos em coordenadas PDF:
+                // [r.x, r.y] -> Top-Left no HTML
+                // [r.x + r.w, r.y] -> Top-Right no HTML
+                // [r.x, r.y + r.h] -> Bottom-Left no HTML
+                // [r.x + r.w, r.y + r.h] -> Bottom-Right no HTML
+                const pTL = vp.convertToPdfPoint(r.x * vp.width, r.y * vp.height);
+                const pTR = vp.convertToPdfPoint((r.x + r.w) * vp.width, r.y * vp.height);
+                const pBL = vp.convertToPdfPoint(r.x * vp.width, (r.y + r.h) * vp.height);
+                const pBR = vp.convertToPdfPoint((r.x + r.w) * vp.width, (r.y + r.h) * vp.height);
+                
+                const xs = [pTL[0], pTR[0], pBL[0], pBR[0]];
+                const ys = [pTL[1], pTR[1], pBL[1], pBR[1]];
+                const rect = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+                
+                // QuadPoints no padrão ISO 32000-1 para PDF-XChange / leitores compatíveis:
+                // p1 (top-left), p2 (top-right), p3 (bottom-left), p4 (bottom-right)
+                const quadPoints = [
+                    pTL[0], pTL[1],
+                    pTR[0], pTR[1],
+                    pBL[0], pBL[1],
+                    pBR[0], pBR[1]
+                ];
+                
+                const annotDict = {
+                    Type: 'Annot',
+                    Subtype: 'Highlight',
+                    Rect: rect,
+                    QuadPoints: quadPoints,
+                    C: rgb,
+                    CA: 0.45,
+                    F: 4,
+                    NM: PDFString.of(generateAnnotId('hl', `${hIdx}-${Math.round(r.x * 1000)}`, pageNum)),
+                    Contents: PDFHexString.fromText(h.text || ''),
+                    T: PDFHexString.fromText('BookOS'),
+                    M: PDFString.of(new Date().toISOString())
+                };
+                
+                const ref = doc.context.register(doc.context.obj(annotDict));
+                newAnnots.push(ref);
+            }
+        }
+
+        // 2. Inserir Notas de Texto (Sticky Notes) do BookOS nesta página
+        const pageNotes = (b.notes || []).filter(n => n.page === pageNum);
+        for (let nIdx = 0; nIdx < pageNotes.length; nIdx++) {
+            const n = pageNotes[nIdx];
+            const box = page.getCropBox() || page.getMediaBox();
+            const rect = [
+                box.x + 16 + (nIdx * 24),
+                box.y + box.height - 40,
+                box.x + 36 + (nIdx * 24),
+                box.y + box.height - 20
+            ];
+            
+            const annotDict = {
+                Type: 'Annot',
+                Subtype: 'Text',
+                Rect: rect,
+                Contents: PDFHexString.fromText(n.text || ''),
+                Name: 'Comment',
+                C: [1, 0.85, 0.2],
+                F: 4,
+                NM: PDFString.of(generateAnnotId('note', nIdx, pageNum)),
+                T: PDFHexString.fromText('BookOS'),
+                M: PDFString.of(new Date().toISOString())
+            };
+            
+            const ref = doc.context.register(doc.context.obj(annotDict));
+            newAnnots.push(ref);
+        }
+
+        page.node.set(PDFName.of('Annots'), newAnnots);
+    }
+
+    const modifiedBytes = await doc.save({ useObjectStreams: false });
+    
+    // Substituição segura no mesmo volume através do comando nativo Rust
+    if(exportCopy){const version=(Number(b.exportVersion)||0)+1;const result=await tauriInvoke('save_versioned_copy',{filePath:b.path,data:Array.from(modifiedBytes),version,page:b.page||1});if(!result.success)throw Error(result.message);b.exportVersion=version;await nativeSaveConfig();status.textContent=result.message;return true;}
+    const result = await tauriInvoke('safe_save_pdf', {
+        filePath: b.path,
+        data: Array.from(modifiedBytes),
+        expectedModified: before.last_modified
+    });
+
+    if (result.success) {
+        const meta = await tauriInvoke('get_file_metadata', { filePath: b.path });
+        b.lastModified = meta.last_modified;
+        b.size = meta.size;
+        await nativeSaveConfig();
+        const msg = '✓ Anotações gravadas com sucesso no arquivo original!';
+        status.textContent = msg;
+        if (typeof showToast === 'function') showToast(msg);
+        console.log('BookOS: Anotações gravadas com sucesso em', b.path);
+        setTimeout(() => { if (status.textContent.includes('gravadas')) status.textContent = ''; }, 4000);
+        return true;
+    } else {
+        throw new Error(result.message);
+    }
+}
+
+// Exportar cópia versionada (Ctrl + Shift + S)
+async function nativeExportVersionedCopy(b) {
+    if (!b || b.format !== 'pdf') throw new Error('Formato não suportado para exportação.');
+    if (!b.path) await nativeResolveOriginal(b);
+
+    if (!window.PDFLib) {
+        await new Promise((resolve, reject) => {
+            const script = document.createElement('script');
+            script.src = 'vendor/pdf-lib.min.js';
+            script.onload = resolve;
+            script.onerror = () => reject(new Error('Exportador PDF indisponível.'));
+            document.head.append(script);
+        });
+    }
+
+    const { PDFDocument } = window.PDFLib;
+    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+    const doc = await PDFDocument.load(new Uint8Array(rawBytes), { ignoreEncryption: true });
+
+    const version = (Number(b.exportVersion) || 0) + 1;
+    const pageNumber = b.page || 1;
+    const label = 'V' + String(version).padStart(2, '0');
+    
+    const keywords = doc.getKeywords();
+    doc.setKeywords([keywords || '', 'BookOS ' + label, 'Pagina ' + pageNumber].filter(Boolean));
+    const modifiedBytes = await doc.save({ useObjectStreams: false });
+
+    const result = await tauriInvoke('save_versioned_copy', {
+        filePath: b.path,
+        data: Array.from(modifiedBytes),
+        version: version,
+        page: pageNumber
+    });
+
+    if (result.success) {
+        b.exportVersion = version;
+        await nativeSaveConfig();
+        status.textContent = '✓ ' + result.message;
+        setTimeout(() => { if (status.textContent.includes('exportada')) status.textContent = ''; }, 4000);
+        return true;
+    } else {
+        throw new Error(result.message);
+    }
+}
+
+// Exportação explícita para o escopo global (window)
+window.nativeInit = nativeInit;
+window.nativeSaveConfig = nativeSaveConfig;
+window.nativeScanAndSync = nativeScanAndSync;
+window.nativeResolveOriginal = nativeResolveOriginal;
+window.nativeSavePDFAnnotations = nativeSavePDFAnnotations;
+window.nativeExportVersionedCopy = b=>nativeSavePDFAnnotations(b,true);
