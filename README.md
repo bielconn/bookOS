@@ -16,9 +16,9 @@ Navegue pelas capas e retome a leitura de onde parou.
 
 A linha em vermelho acompanha o texto sob o cursor. Use o Caderno para consultar anotações, resumos e páginas salvas sem sair do livro.
 
-![Leitor PDF do BookOS com uma linha em vermelho e o Caderno aberto na lateral](docs/images/leitor-e-caderno.jpg)
+![O cursor passa pelas linhas do PDF e a linha sob o cursor fica vermelha, com o Caderno aberto na lateral](docs/images/foco-de-leitura.gif)
 
-*Captura do leitor com um livro de demonstração.*
+*Demonstração animada do foco de leitura com um livro de exemplo.*
 
 ## Comece a ler
 
