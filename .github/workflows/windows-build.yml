@@ -32,7 +32,6 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-          cache: 'npm'
 
       - name: Define unique version for this build
         shell: pwsh
@@ -41,7 +40,7 @@ jobs:
           Write-Host "Building BookOS v$env:BOOKOS_VERSION"
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install --no-audit --no-fund
 
       - name: Build Windows installer & portable
         run: npx electron-builder --win nsis portable --publish never
