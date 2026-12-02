@@ -6,6 +6,198 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 
 let mainWindow = null;
+let activeFolderWatcher = null;
+let watchedFolderPath = null;
+let watchedFilesSnapshot = new Map();
+let watchDebounceTimer = null;
+let watchRetryCount = 0;
+const savingPaths = new Set();
+
+function normFsPath(p) {
+  return String(p || '').trim().toLowerCase().replace(/\//g, '\\').replace(/\\+$/, '');
+}
+
+function isIgnoredWatchFilename(filename) {
+  if (!filename) return false;
+  const s = String(filename);
+  return /\.bookos_(tmp_[^\\/.]+(?:\.tmp)?|backup\.pdf)$/i.test(s) ||
+    /\.(crdownload|part|tmp|opdownload)$/i.test(s);
+}
+
+function scanFolderFiles(folderPath) {
+  const results = [];
+  const stack = [folderPath];
+
+  while (stack.length > 0) {
+    const currentDir = stack.pop();
+    try {
+      const entries = fs.readdirSync(currentDir, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(currentDir, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(fullPath);
+        } else if (entry.isFile()) {
+          const ext = path.extname(entry.name).toLowerCase().replace('.', '');
+          if (ext === 'pdf' || ext === 'epub') {
+            try {
+              const stat = fs.statSync(fullPath);
+              results.push({
+                name: entry.name,
+                path: fullPath,
+                size: stat.size,
+                last_modified: stat.mtimeMs,
+                format: ext
+              });
+            } catch {
+              // Ignore unreadable file
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore unreadable directory
+    }
+  }
+
+  results.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
+  return results;
+}
+
+function isFileReadyForImport(filePath, size) {
+  if (!size || size <= 0) return false;
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    fs.closeSync(fd);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function stopWatchingLibraryFolder() {
+  if (watchDebounceTimer) {
+    clearTimeout(watchDebounceTimer);
+    watchDebounceTimer = null;
+  }
+  if (activeFolderWatcher) {
+    try { activeFolderWatcher.close(); } catch {}
+    activeFolderWatcher = null;
+  }
+  watchedFolderPath = null;
+  watchedFilesSnapshot.clear();
+  watchRetryCount = 0;
+}
+
+function scheduleWatchReconcile(delayMs = 350) {
+  if (!watchedFolderPath) return;
+  if (watchDebounceTimer) clearTimeout(watchDebounceTimer);
+  watchDebounceTimer = setTimeout(() => {
+    watchDebounceTimer = null;
+    reconcileWatchedFolder();
+  }, delayMs);
+}
+
+function reconcileWatchedFolder() {
+  if (!watchedFolderPath || !mainWindow || mainWindow.isDestroyed()) return;
+  try {
+    if (!fs.existsSync(watchedFolderPath) || !fs.statSync(watchedFolderPath).isDirectory()) {
+      return;
+    }
+  } catch {
+    return;
+  }
+
+  const scanned = scanFolderFiles(watchedFolderPath);
+  const readyFiles = [];
+  let hasPendingNewFile = false;
+
+  for (const f of scanned) {
+    const key = normFsPath(f.path);
+    const known = watchedFilesSnapshot.has(key);
+    if (!known && !isFileReadyForImport(f.path, f.size)) {
+      hasPendingNewFile = true;
+      continue;
+    }
+    readyFiles.push(f);
+  }
+
+  let changed = readyFiles.length !== watchedFilesSnapshot.size;
+  if (!changed) {
+    for (const f of readyFiles) {
+      const prev = watchedFilesSnapshot.get(normFsPath(f.path));
+      if (!prev || prev.size !== f.size || Math.abs(prev.last_modified - f.last_modified) > 1000) {
+        changed = true;
+        break;
+      }
+    }
+  }
+
+  if (changed) {
+    const nextMap = new Map();
+    for (const f of readyFiles) {
+      nextMap.set(normFsPath(f.path), { size: f.size, last_modified: f.last_modified });
+    }
+    watchedFilesSnapshot = nextMap;
+    mainWindow.webContents.send('library-folder-sync', {
+      folderPath: watchedFolderPath,
+      files: readyFiles
+    });
+  }
+
+  if (hasPendingNewFile && watchRetryCount < 20) {
+    watchRetryCount++;
+    scheduleWatchReconcile(500);
+  } else {
+    watchRetryCount = 0;
+  }
+}
+
+function startWatchingLibraryFolder(folderPath) {
+  if (!folderPath) {
+    stopWatchingLibraryFolder();
+    return false;
+  }
+  try {
+    if (!fs.existsSync(folderPath) || !fs.statSync(folderPath).isDirectory()) {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  if (activeFolderWatcher && normFsPath(watchedFolderPath) === normFsPath(folderPath)) {
+    return true;
+  }
+
+  stopWatchingLibraryFolder();
+  watchedFolderPath = folderPath;
+
+  const initialFiles = scanFolderFiles(folderPath);
+  for (const f of initialFiles) {
+    watchedFilesSnapshot.set(normFsPath(f.path), { size: f.size, last_modified: f.last_modified });
+  }
+
+  try {
+    activeFolderWatcher = fs.watch(folderPath, { recursive: true, persistent: false }, (eventType, filename) => {
+      if (!watchedFolderPath) return;
+      if (filename) {
+        if (isIgnoredWatchFilename(filename)) return;
+        const full = path.join(watchedFolderPath, String(filename));
+        if (savingPaths.has(normFsPath(full))) return;
+      }
+      watchRetryCount = 0;
+      scheduleWatchReconcile(350);
+    });
+    activeFolderWatcher.on('error', (err) => {
+      console.warn('Watcher error:', err);
+    });
+    return true;
+  } catch (err) {
+    console.warn('Falha ao iniciar monitoramento da pasta:', err);
+    stopWatchingLibraryFolder();
+    return false;
+  }
+}
 
 function extractBookArg(argv) {
   for (const raw of (argv || []).slice(1)) {
@@ -113,43 +305,15 @@ ipcMain.handle('scan_folder', async (event, { folderPath }) => {
   if (!folderPath || !fs.existsSync(folderPath)) {
     throw new Error('A pasta informada não existe ou não é um diretório válido.');
   }
+  return scanFolderFiles(folderPath);
+});
 
-  const results = [];
-  const stack = [folderPath];
-
-  while (stack.length > 0) {
-    const currentDir = stack.pop();
-    try {
-      const entries = fs.readdirSync(currentDir, { withFileTypes: true });
-      for (const entry of entries) {
-        const fullPath = path.join(currentDir, entry.name);
-        if (entry.isDirectory()) {
-          stack.push(fullPath);
-        } else if (entry.isFile()) {
-          const ext = path.extname(entry.name).toLowerCase().replace('.', '');
-          if (ext === 'pdf' || ext === 'epub') {
-            try {
-              const stat = fs.statSync(fullPath);
-              results.push({
-                name: entry.name,
-                path: fullPath,
-                size: stat.size,
-                last_modified: stat.mtimeMs,
-                format: ext
-              });
-            } catch (statErr) {
-              // Ignore unreadable file
-            }
-          }
-        }
-      }
-    } catch (readErr) {
-      // Ignore unreadable directory
-    }
+ipcMain.handle('watch_folder', async (event, { folderPath }) => {
+  if (!folderPath) {
+    stopWatchingLibraryFolder();
+    return false;
   }
-
-  results.sort((a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()));
-  return results;
+  return startWatchingLibraryFolder(folderPath);
 });
 
 ipcMain.handle('read_binary_file', async (event, { filePath }) => {
@@ -189,47 +353,60 @@ ipcMain.handle('safe_save_pdf', async (event, { filePath, data, expectedModified
   const tempPath = path.join(parentDir, `${parsed.name}.bookos_tmp_${crypto.randomUUID()}.tmp`);
 
   const buffer = Buffer.from(data);
+  const normTarget = normFsPath(filePath);
+  savingPaths.add(normTarget);
 
-  // 1. Gravar no arquivo temporário no mesmo diretório
-  await fs.promises.writeFile(tempPath, buffer);
-
-  // 2. Fazer cópia de backup do original
   try {
-    await fs.promises.copyFile(filePath, backupPath);
-  } catch (backupErr) {
-    if (fs.existsSync(tempPath)) {
-      await fs.promises.unlink(tempPath).catch(() => {});
-    }
-    throw new Error(`Falha ao criar cópia de segurança antes do salvamento: ${backupErr.message}`);
-  }
+    // 1. Gravar no arquivo temporário no mesmo diretório
+    await fs.promises.writeFile(tempPath, buffer);
 
-  // 3. Sobrescrever o arquivo original
-  try {
-    await fs.promises.writeFile(filePath, buffer);
-    // Remover temporário
-    if (fs.existsSync(tempPath)) {
-      await fs.promises.unlink(tempPath).catch(() => {});
-    }
-    // Remover backup após sucesso
-    if (fs.existsSync(backupPath)) {
-      await fs.promises.unlink(backupPath).catch(() => {});
+    // 2. Fazer cópia de backup do original
+    try {
+      await fs.promises.copyFile(filePath, backupPath);
+    } catch (backupErr) {
+      if (fs.existsSync(tempPath)) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+      }
+      throw new Error(`Falha ao criar cópia de segurança antes do salvamento: ${backupErr.message}`);
     }
 
-    return {
-      success: true,
-      path: filePath,
-      backup_path: null,
-      message: 'Anotações gravadas diretamente no PDF original com sucesso.'
-    };
-  } catch (writeErr) {
-    // Restaurar original a partir do backup
-    if (fs.existsSync(backupPath)) {
-      await fs.promises.copyFile(backupPath, filePath).catch(() => {});
+    // 3. Sobrescrever o arquivo original
+    try {
+      await fs.promises.writeFile(filePath, buffer);
+      // Remover temporário
+      if (fs.existsSync(tempPath)) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+      }
+      // Remover backup após sucesso
+      if (fs.existsSync(backupPath)) {
+        await fs.promises.unlink(backupPath).catch(() => {});
+      }
+
+      try {
+        const afterStat = await fs.promises.stat(filePath);
+        if (watchedFilesSnapshot.has(normTarget)) {
+          watchedFilesSnapshot.set(normTarget, { size: afterStat.size, last_modified: afterStat.mtimeMs });
+        }
+      } catch {}
+
+      return {
+        success: true,
+        path: filePath,
+        backup_path: null,
+        message: 'Anotações gravadas diretamente no PDF original com sucesso.'
+      };
+    } catch (writeErr) {
+      // Restaurar original a partir do backup
+      if (fs.existsSync(backupPath)) {
+        await fs.promises.copyFile(backupPath, filePath).catch(() => {});
+      }
+      if (fs.existsSync(tempPath)) {
+        await fs.promises.unlink(tempPath).catch(() => {});
+      }
+      throw new Error(`Não foi possível sobrescrever o PDF original (verifique se está aberto e bloqueado em outro programa): ${writeErr.message}`);
     }
-    if (fs.existsSync(tempPath)) {
-      await fs.promises.unlink(tempPath).catch(() => {});
-    }
-    throw new Error(`Não foi possível sobrescrever o PDF original (verifique se está aberto e bloqueado em outro programa): ${writeErr.message}`);
+  } finally {
+    setTimeout(() => savingPaths.delete(normTarget), 1000);
   }
 });
 
@@ -363,6 +540,11 @@ app.whenReady().then(() => {
   });
 });
 
+app.on('before-quit', () => {
+  stopWatchingLibraryFolder();
+});
+
 app.on('window-all-closed', () => {
+  stopWatchingLibraryFolder();
   if (process.platform !== 'darwin') app.quit();
 });
