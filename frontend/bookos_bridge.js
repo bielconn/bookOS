@@ -39,6 +39,7 @@ async function nativeInit() {
                             if (lb.highlights?.length && !existing.highlights?.length) existing.highlights = lb.highlights;
                             if (lb.notes?.length && !existing.notes?.length) existing.notes = lb.notes;
                             if (lb.marks?.length && !existing.marks?.length) existing.marks = lb.marks;
+                            if (typeof lb.completed === 'boolean') existing.completed = lb.completed;
                         } else {
                             books.push(lb);
                         }
@@ -82,6 +83,7 @@ function hydrateBook(b) {
     if (!b.notes) b.notes = [];
     if (!b.marks) b.marks = [];
     if (!b.epMarks) b.epMarks = [];
+    b.completed = !!b.completed;
     
     if (!b.path) return;
     // Objeto mock de File/Blob para satisfazer as chamadas existentes do index.html (ex: arrayBuffer())
@@ -128,6 +130,7 @@ async function nativeSaveConfig() {
                 readStrength: b.readStrength,
                 readFocus: b.readFocus,
                 readImmersive: b.readImmersive,
+                completed: !!b.completed,
                 exportVersion: b.exportVersion,
                 highlights: b.highlights || [],
                 notes: b.notes || [],
@@ -183,6 +186,7 @@ async function nativeScanAndSync(folderPath) {
                     sourceKey: f.path + '|' + f.size + '|' + f.last_modified,
                     page: 1,
                     total: 1,
+                    completed: false,
                     notes: [],
                     marks: [],
                     highlights: [],
@@ -267,7 +271,7 @@ async function extractEpubCoverBytes(rawBytes) {
         }
 
         if (!coverHref) {
-            const itemM = opf.match(/<item[^>]+href=["']([^"']*(?:cover|capa)[^"']*.(?:jpe?g|png|webp))["']/i);
+            const itemM = opf.match(/<item[^>]+href=["']([^"']*(?:cover|capa)[^"']*\.(?:jpe?g|png|webp))["']/i);
             if (itemM) coverHref = itemM[1];
         }
     }
@@ -279,8 +283,8 @@ async function extractEpubCoverBytes(rawBytes) {
 
     if (!finalZipPath || !zip.file(finalZipPath)) {
         const fileNames = Object.keys(zip.files);
-        const candidate = fileNames.find(n => /(?:^|/)(?:cover|capa).(?:jpe?g|png|webp)$/i.test(n)) ||
-                          fileNames.find(n => /.(?:jpe?g|png|webp)$/i.test(n));
+        const candidate = fileNames.find(n => /(?:^|\/)(?:cover|capa)\.(?:jpe?g|png|webp)$/i.test(n)) ||
+                          fileNames.find(n => /\.(?:jpe?g|png|webp)$/i.test(n));
         if (candidate) finalZipPath = candidate;
     }
 
