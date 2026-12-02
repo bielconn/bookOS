@@ -270,6 +270,24 @@ ipcMain.handle('import_backup', async (event, { sourcePath }) => {
   return val;
 });
 
+ipcMain.handle('save_summary_file', async (event, { content, defaultFileName, format }) => {
+  const isText = format === 'txt' || format === 'text';
+  const ext = isText ? 'txt' : 'md';
+  const safeName = String(defaultFileName || `resumo.${ext}`).replace(/[<>:"/\\|?*]+/g, '_');
+  const res = await dialog.showSaveDialog(mainWindow, {
+    title: 'Salvar resumo das marcações',
+    defaultPath: safeName,
+    filters: isText
+      ? [{ name: 'Texto (.txt)', extensions: ['txt'] }, { name: 'Markdown (.md)', extensions: ['md'] }]
+      : [{ name: 'Markdown (.md)', extensions: ['md'] }, { name: 'Texto (.txt)', extensions: ['txt'] }]
+  });
+  if (res.canceled || !res.filePath) {
+    return { canceled: true };
+  }
+  await fs.promises.writeFile(res.filePath, String(content || ''), 'utf8');
+  return { canceled: false, path: res.filePath };
+});
+
 // -------------------------------------------------------------
 // APP LIFECYCLE
 // -------------------------------------------------------------
