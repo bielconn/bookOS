@@ -10,7 +10,7 @@ Leitor de PDF e EPUB para Windows, com biblioteca 3D, foco de linha e um caderno
 
 Navegue pelas capas e retome a leitura de onde parou.
 
-![Estante 3D do BookOS com livros de demonstração](docs/images/biblioteca-3d.jpg)
+![Captura da estante 3D do BookOS com livros na biblioteca](docs/images/biblioteca-3d.jpg)
 
 ### Leitura e Meu caderno
 
@@ -18,7 +18,7 @@ A linha em vermelho acompanha o texto sob o cursor. Use o Caderno para consultar
 
 ![Leitor PDF do BookOS com uma linha em vermelho e o Caderno aberto na lateral](docs/images/leitor-e-caderno.jpg)
 
-*Capturas do aplicativo com livros de demonstração.*
+*Captura do leitor com um livro de demonstração.*
 
 ## Comece a ler
 
