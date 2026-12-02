@@ -3,5 +3,6 @@ dist/
 *.exe
 *.zip
 *.log
+*.bak
 .DS_Store
 Thumbs.db

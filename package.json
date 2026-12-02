@@ -62,6 +62,7 @@
       "electron/**/*",
       "!electron/assets/BookOSEpubThumb.dll",
       "frontend/**/*",
+      "!frontend/**/*.bak",
       "package.json"
     ],
     "extraResources": [

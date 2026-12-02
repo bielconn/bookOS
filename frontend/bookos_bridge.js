@@ -1,17 +1,13 @@
-// BookOS Native Tauri Bridge v0.1.1
+// Electron bridge for the BookOS reader.
 const isElectron = !!(window.bookOSApi && typeof window.bookOSApi.invoke === 'function');
 async function universalInvoke(cmd, args = {}) {
     if (isElectron) return await window.bookOSApi.invoke(cmd, args);
     throw new Error('Runtime nativo Electron indisponível.');
 }
-const tauriInvoke = universalInvoke;
-const isTauri = isElectron;
 
-window.isTauri = isTauri;
 window.isElectron = isElectron;
 window.universalInvoke = universalInvoke;
-window.tauriInvoke = tauriInvoke;
-console.log('BookOS Desktop native mode:', isTauri);
+console.log('BookOS Desktop native mode:', isElectron);
 
 let appConfig = {
     library_folder: null,
@@ -133,9 +129,9 @@ async function collectLivePathSet(folderPath = null, filePathSet = null) {
         .map(b => b.path)
         .filter(p => p && (!folderPath || !filePathSet || !isPathInsideFolder(p, folderPath)));
     const unique = Array.from(new Set(candidates));
-    if (isTauri && unique.length > 0) {
+    if (isElectron && unique.length > 0) {
         try {
-            const res = await tauriInvoke('check_paths_exist', { paths: unique });
+            const res = await universalInvoke('check_paths_exist', { paths: unique });
             if (res && typeof res === 'object') {
                 for (const [rawPath, exists] of Object.entries(res)) {
                     if (exists) live.add(normPath(rawPath));
@@ -233,9 +229,9 @@ async function syncIndexedDB() {
 }
 
 async function nativeInit() {
-    if (!isTauri) return false;
+    if (!isElectron) return false;
     try {
-        const loaded = await tauriInvoke('load_app_data');
+        const loaded = await universalInvoke('load_app_data');
         let initialLiveSet = null;
         if (loaded && typeof loaded === 'object') {
             appConfig = {
@@ -249,7 +245,7 @@ async function nativeInit() {
             ]));
             if (prePaths.length > 0) {
                 try {
-                    const existsMap = await tauriInvoke('check_paths_exist', { paths: prePaths });
+                    const existsMap = await universalInvoke('check_paths_exist', { paths: prePaths });
                     if (existsMap && typeof existsMap === 'object') {
                         initialLiveSet = new Set(
                             Object.entries(existsMap).filter(([, ok]) => !!ok).map(([p]) => normPath(p))
@@ -287,7 +283,7 @@ async function nativeInit() {
         let folderExists = false;
         if (appConfig.library_folder) {
             try {
-                const check = await tauriInvoke('check_paths_exist', { paths: [appConfig.library_folder] });
+                const check = await universalInvoke('check_paths_exist', { paths: [appConfig.library_folder] });
                 folderExists = check && typeof check === 'object' ? !!check[appConfig.library_folder] : true;
             } catch {
                 folderExists = true;
@@ -296,7 +292,7 @@ async function nativeInit() {
 
         // Pasta padrão caso nenhuma exista ou a pasta anterior tenha sido movida
         if (!appConfig.library_folder || !folderExists) {
-            const defFolder = await tauriInvoke('get_default_books_folder');
+            const defFolder = await universalInvoke('get_default_books_folder');
             if (defFolder) {
                 appConfig.library_folder = defFolder;
                 await nativeSaveConfig();
@@ -333,9 +329,9 @@ function hydrateBook(b) {
         size: b.size || 0,
         lastModified: b.lastModified || Date.now(),
         arrayBuffer: async () => {
-            if (isTauri && b.path) {
+            if (isElectron && b.path) {
                 try {
-                    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+                    const rawBytes = await universalInvoke('read_binary_file', { filePath: b.path });
                     return new Uint8Array(rawBytes).buffer;
                 } catch (e) {
                     console.warn('Falha ao ler arquivo nativo no caminho', b.path, e);
@@ -350,7 +346,7 @@ function hydrateBook(b) {
 }
 
 async function nativeSaveConfig() {
-    if (!isTauri) return;
+    if (!isElectron) return;
     try {
         const payload = {
             library_folder: appConfig.library_folder,
@@ -382,7 +378,7 @@ async function nativeSaveConfig() {
                 epMarks: b.epMarks || []
             }))
         };
-        await tauriInvoke('save_app_data', { data: payload });
+        await universalInvoke('save_app_data', { data: payload });
     } catch (e) {
         console.warn('Erro ao salvar AppData nativo:', e);
     }
@@ -585,10 +581,10 @@ async function nativeScanAndSync(folderPath) {
         if (typeof active === 'undefined' || !active) {
             status.textContent = 'Verificando pasta de livros...';
         }
-        if (isTauri) {
-            await tauriInvoke('watch_folder', { folderPath }).catch(() => {});
+        if (isElectron) {
+            await universalInvoke('watch_folder', { folderPath }).catch(() => {});
         }
-        const files = await tauriInvoke('scan_folder', { folderPath });
+        const files = await universalInvoke('scan_folder', { folderPath });
         return await reconcileLibraryWithFiles(folderPath, files, { fromWatcher: false });
     } catch (e) {
         error(e);
@@ -673,7 +669,7 @@ async function generateCoverSilently(b) {
             if (!pdfjsLib.GlobalWorkerOptions.workerSrc) {
                 pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
             }
-            const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+            const rawBytes = await universalInvoke('read_binary_file', { filePath: b.path });
             const doc = await pdfjsLib.getDocument({
                 data: new Uint8Array(rawBytes),
                 isEvalSupported: false
@@ -692,7 +688,7 @@ async function generateCoverSilently(b) {
             await syncIndexedDB();
             window.refreshBookOSLibraryGrid?.(true);
         } else if (b.format === 'epub') {
-            const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+            const rawBytes = await universalInvoke('read_binary_file', { filePath: b.path });
             let coverDataUrl = await extractEpubCoverBytes(new Uint8Array(rawBytes));
             
             if (window.ePub) {
@@ -734,10 +730,10 @@ async function generateCoverSilently(b) {
 async function nativeResolveOriginal(b) {
     if (b.path) return b.path;
     
-    const folder = appConfig.library_folder || await tauriInvoke('get_default_books_folder');
+    const folder = appConfig.library_folder || await universalInvoke('get_default_books_folder');
     if (!folder) throw new Error('Vincule a pasta dos PDFs na biblioteca.');
     
-    const files = await tauriInvoke('scan_folder', { folderPath: folder });
+    const files = await universalInvoke('scan_folder', { folderPath: folder });
     const normalize = s => String(s || '').normalize('NFC').trim().toLowerCase().replace(/\.pdf$/i, '');
     const targetTitle = normalize(b.pdf?.name || b.title);
     
@@ -748,7 +744,7 @@ async function nativeResolveOriginal(b) {
     const f = candidates[0];
     if (b.pdf instanceof Blob) {
       const old=new Uint8Array(await b.pdf.arrayBuffer());
-      const disk=new Uint8Array(await tauriInvoke('read_binary_file',{filePath:f.path}));
+      const disk=new Uint8Array(await universalInvoke('read_binary_file',{filePath:f.path}));
       if(old.length!==disk.length||!old.every((v,i)=>v===disk[i])) throw new Error('O PDF em disco difere da cópia local; não foi sobrescrito.');
     }
     b.path = f.path;
@@ -780,8 +776,8 @@ async function nativeSavePDFAnnotations(b, exportCopy=false) {
     const { PDFDocument, PDFName, PDFString, PDFArray, PDFDict, PDFHexString } = window.PDFLib;
     
     // Ler os bytes mais recentes do arquivo original no disco
-    const before = await tauriInvoke('get_file_metadata',{filePath:b.path});
-    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+    const before = await universalInvoke('get_file_metadata',{filePath:b.path});
+    const rawBytes = await universalInvoke('read_binary_file', { filePath: b.path });
     const doc = await PDFDocument.load(new Uint8Array(rawBytes));
     const pages = doc.getPages();
     
@@ -902,15 +898,15 @@ async function nativeSavePDFAnnotations(b, exportCopy=false) {
     const modifiedBytes = await doc.save({ useObjectStreams: false });
     
     // Substituição segura no mesmo volume através do comando nativo Rust
-    if(exportCopy){const version=(Number(b.exportVersion)||0)+1;const result=await tauriInvoke('save_versioned_copy',{filePath:b.path,data:Array.from(modifiedBytes),version,page:b.page||1});if(!result.success)throw Error(result.message);b.exportVersion=version;await nativeSaveConfig();status.textContent=result.message;return true;}
-    const result = await tauriInvoke('safe_save_pdf', {
+    if(exportCopy){const version=(Number(b.exportVersion)||0)+1;const result=await universalInvoke('save_versioned_copy',{filePath:b.path,data:Array.from(modifiedBytes),version,page:b.page||1});if(!result.success)throw Error(result.message);b.exportVersion=version;await nativeSaveConfig();status.textContent=result.message;return true;}
+    const result = await universalInvoke('safe_save_pdf', {
         filePath: b.path,
         data: Array.from(modifiedBytes),
         expectedModified: before.last_modified
     });
 
     if (result.success) {
-        const meta = await tauriInvoke('get_file_metadata', { filePath: b.path });
+        const meta = await universalInvoke('get_file_metadata', { filePath: b.path });
         b.lastModified = meta.last_modified;
         b.size = meta.size;
         await nativeSaveConfig();
@@ -941,7 +937,7 @@ async function nativeExportVersionedCopy(b) {
     }
 
     const { PDFDocument } = window.PDFLib;
-    const rawBytes = await tauriInvoke('read_binary_file', { filePath: b.path });
+    const rawBytes = await universalInvoke('read_binary_file', { filePath: b.path });
     const doc = await PDFDocument.load(new Uint8Array(rawBytes), { ignoreEncryption: true });
 
     const version = (Number(b.exportVersion) || 0) + 1;
@@ -952,7 +948,7 @@ async function nativeExportVersionedCopy(b) {
     doc.setKeywords([keywords || '', 'BookOS ' + label, 'Pagina ' + pageNumber].filter(Boolean));
     const modifiedBytes = await doc.save({ useObjectStreams: false });
 
-    const result = await tauriInvoke('save_versioned_copy', {
+    const result = await universalInvoke('save_versioned_copy', {
         filePath: b.path,
         data: Array.from(modifiedBytes),
         version: version,
@@ -973,13 +969,13 @@ async function nativeExportVersionedCopy(b) {
 let externalOpenQueue = null;
 
 async function openBookFromPath(filePath) {
-    if (!isTauri || !filePath) return false;
+    if (!isElectron || !filePath) return false;
     if (typeof openBook !== 'function' || typeof books === 'undefined' || !Array.isArray(books)) {
         externalOpenQueue = filePath;
         return false;
     }
     try {
-        const meta = await tauriInvoke('get_file_metadata', { filePath });
+        const meta = await universalInvoke('get_file_metadata', { filePath });
         if (!meta || !meta.path) return false;
         clearIgnoredBook(meta);
         const ext = meta.format === 'epub' ? 'epub' : 'pdf';
@@ -1025,9 +1021,9 @@ async function openBookFromPath(filePath) {
 }
 
 async function consumePendingOpenBook(peekPathOnly) {
-    if (!isTauri) return null;
+    if (!isElectron) return null;
     try {
-        const p = externalOpenQueue || await tauriInvoke('consume_pending_open_file');
+        const p = externalOpenQueue || await universalInvoke('consume_pending_open_file');
         externalOpenQueue = null;
         if (!p) return null;
         if (peekPathOnly) return p;
@@ -1040,16 +1036,16 @@ async function consumePendingOpenBook(peekPathOnly) {
 }
 
 async function openDefaultPdfSettings() {
-    if (!isTauri) return false;
+    if (!isElectron) return false;
     try {
-        return await tauriInvoke('open_default_apps_settings');
+        return await universalInvoke('open_default_apps_settings');
     } catch (e) {
         if (typeof error === 'function') error(e);
         return false;
     }
 }
 
-if (isTauri && window.bookOSApi && typeof window.bookOSApi.on === 'function') {
+if (isElectron && window.bookOSApi && typeof window.bookOSApi.on === 'function') {
     window.bookOSApi.on('open-external-book', filePath => {
         if (filePath) openBookFromPath(filePath);
     });
