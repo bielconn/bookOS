@@ -1405,12 +1405,14 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const colorCounts = computeColorCounts(baseItems, opts.includeBookmarks);
     const groups = groupFilteredItems(extracted, filtered, opts);
     const tf = buildTermFreq(filtered);
-    const textGroups = (opts.level === 'essential' && opts.groupBy !== 'flow')
+    const essentialGroups = opts.groupBy !== 'flow'
       ? groups.map(g => {
           const ess = selectEssentialIndices(g.items, tf, 0.38);
           return { ...g, items: g.items.filter((_, idx) => ess.has(idx)) };
         })
       : groups;
+    const essentialCount = essentialGroups.reduce((sum, g) => sum + g.items.length, 0);
+    const textGroups = opts.level === 'essential' ? essentialGroups : groups;
 
     const lines = [];
     const title = extracted.book?.title || 'Livro';
@@ -1505,6 +1507,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
       text: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n',
       html,
       itemCount: filtered.length,
+      essentialCount,
       highlightCount,
       noteCount,
       pagesCovered: pagesSet.size,
@@ -1611,51 +1614,54 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
       ? root.esc
       : (s => String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
 
+    const showAuthor = !!(b.author && !String(b.title || '').toLowerCase().includes(String(b.author).toLowerCase()));
+
     modalEl = document.createElement('div');
     modalEl.className = 'summary-backdrop';
     modalEl.innerHTML = `
-      <div class="summary-modal" role="dialog" aria-modal="true" aria-label="Resumo das marcações">
+      <div class="summary-modal is-landing" role="dialog" aria-modal="true" aria-label="Resumo do livro">
         <div class="summary-head">
           <div>
-            <h2>Resumo das marcações</h2>
-            <p class="summary-sub">${esc(b.title)}${b.author ? ' · ' + esc(b.author) : ''}</p>
+            <h2>Resumo do livro</h2>
+            <p class="summary-sub">${esc(b.title)}${showAuthor ? ' · ' + esc(b.author) : ''}</p>
           </div>
           <button type="button" class="summary-close" title="Fechar (Esc)" aria-label="Fechar">×</button>
         </div>
         <div class="summary-controls">
-          <label>Organizar por
-            <select id="sumGroup">
-              <option value="chapter">Por capítulo / tópicos</option>
-              <option value="page">Por página</option>
-              <option value="color">Por cor</option>
-              <option value="flow">Resumo corrido</option>
-            </select>
-          </label>
-          <label>Formato
-            <select id="sumFormat">
-              <option value="markdown">Markdown (.md)</option>
-              <option value="txt">Texto simples (.txt)</option>
-              <option value="html">Landing Page (.html)</option>
-            </select>
-          </label>
-          <label>Nível
-            <select id="sumLevel">
-              <option value="essential">Essencial (Resumido)</option>
-              <option value="full">Completo (Tudo)</option>
-            </select>
-          </label>
-          <label class="sum-check"><input id="sumPages" type="checkbox" checked> Páginas</label>
-          <label class="sum-check"><input id="sumNotes" type="checkbox" checked> Notas</label>
-          <label class="sum-check"><input id="sumDedupe" type="checkbox" checked> Sem duplicadas</label>
+          <div class="sum-tabs" id="sumTabs" role="tablist" aria-label="Formato do resumo">
+            <button type="button" role="tab" data-fmt="html" class="is-on">Página visual</button>
+            <button type="button" role="tab" data-fmt="txt">Texto limpo</button>
+            <button type="button" role="tab" data-fmt="markdown">Markdown</button>
+          </div>
+          <div class="summary-ctrl-group">
+            <label>Tamanho
+              <select id="sumLevel">
+                <option value="essential">Só o essencial</option>
+                <option value="full">Todas as marcações</option>
+              </select>
+            </label>
+            <label>Agrupar
+              <select id="sumGroup">
+                <option value="chapter">Por capítulo</option>
+                <option value="page">Por página</option>
+                <option value="color">Por cor</option>
+                <option value="flow">Texto corrido</option>
+              </select>
+            </label>
+            <label class="sum-check"><input id="sumPages" type="checkbox" checked> Páginas</label>
+            <label class="sum-check" id="sumNotesWrap"><input id="sumNotes" type="checkbox" checked> Notas</label>
+          </div>
         </div>
-        <div class="summary-colors" id="sumColors"></div>
-        <div class="summary-stats" id="sumStats">Extraindo marcações localmente...</div>
-        <textarea id="summaryPreview" readonly spellcheck="false" placeholder="Carregando marcações..."></textarea>
-        <iframe id="summaryHtmlPreview" sandbox="allow-scripts" title="Prévia da Landing Page" hidden></iframe>
+        <div class="summary-meta-bar">
+          <div class="summary-colors" id="sumColors"></div>
+          <div class="summary-stats" id="sumStats">Preparando o resumo do livro...</div>
+        </div>
+        <textarea id="summaryPreview" readonly spellcheck="false" placeholder="Carregando marcações..." hidden></textarea>
+        <iframe id="summaryHtmlPreview" sandbox="allow-scripts" title="Resumo visual do livro"></iframe>
         <div class="summary-foot">
-          <button type="button" id="sumOpenBrowserBtn" hidden>Abrir no navegador</button>
-          <button type="button" id="sumCopyBtn" class="sum-primary" disabled>Copiar resumo</button>
-          <button type="button" id="sumExportBtn" disabled>Salvar arquivo (.md)</button>
+          <button type="button" id="sumOpenBrowserBtn" class="sum-primary" disabled>Abrir em tela cheia</button>
+          <button type="button" id="sumCopyBtn" disabled>Copiar texto</button>
+          <button type="button" id="sumExportBtn" disabled>Salvar página (.html)</button>
         </div>
       </div>`;
 
@@ -1686,13 +1692,14 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const openBrowserBtn = modalEl.querySelector('#sumOpenBrowserBtn');
     const copyBtn = modalEl.querySelector('#sumCopyBtn');
     const exportBtn = modalEl.querySelector('#sumExportBtn');
+    const tabBtns = Array.from(modalEl.querySelectorAll('#sumTabs button'));
     const groupSel = modalEl.querySelector('#sumGroup');
-    const formatSel = modalEl.querySelector('#sumFormat');
     const levelSel = modalEl.querySelector('#sumLevel');
     const pagesChk = modalEl.querySelector('#sumPages');
     const notesChk = modalEl.querySelector('#sumNotes');
-    const dedupeChk = modalEl.querySelector('#sumDedupe');
+    const notesWrap = modalEl.querySelector('#sumNotesWrap');
 
+    let currentFormat = 'html';
     let colorFilter = 'all';
     let extracted = null;
     let currentBuilt = null;
@@ -1704,9 +1711,11 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
         { key: 'green', label: 'Verde', dot: '#65dc78' },
         { key: 'blue', label: 'Azul', dot: '#55aaff' },
         { key: 'red', label: 'Vermelho', dot: '#ff5757' },
-        { key: 'notes', label: 'Com notas', dot: '#a78bfa' }
+        { key: 'notes', label: 'Notas', dot: '#a78bfa' }
       ];
+      const activeCats = defs.filter(d => d.key !== 'all' && (counts[d.key] || 0) > 0);
       colorsEl.replaceChildren();
+      if (activeCats.length <= 1) return;
       for (const d of defs) {
         const count = counts[d.key] || 0;
         if (d.key !== 'all' && count === 0) continue;
@@ -1724,7 +1733,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 
     function refreshSummary() {
       if (!extracted) return;
-      const fmt = formatSel.value;
+      const fmt = currentFormat;
       const isHtml = fmt === 'html';
       currentBuilt = buildBookSummary(extracted, {
         colorFilter,
@@ -1733,8 +1742,11 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
         level: levelSel.value,
         includePages: pagesChk.checked,
         includeNotes: notesChk.checked,
-        dedupe: dedupeChk.checked
+        dedupe: true
       });
+      if (notesWrap) {
+        notesWrap.hidden = (currentBuilt.colorCounts.notes || 0) === 0;
+      }
       renderColorButtons(currentBuilt.colorCounts);
       previewEl.value = currentBuilt.text;
       previewEl.hidden = isHtml;
@@ -1750,25 +1762,36 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
       exportBtn.disabled = !hasContent;
       openBrowserBtn.hidden = !isHtml;
       openBrowserBtn.disabled = !hasContent;
+      copyBtn.classList.toggle('sum-primary', !isHtml);
       exportBtn.textContent = isHtml
-        ? 'Salvar Landing Page (.html)'
-        : (fmt === 'txt' ? 'Salvar arquivo (.txt)' : 'Salvar arquivo (.md)');
-      statsEl.textContent = hasContent
-        ? `${currentBuilt.highlightCount} destaque(s) · ${currentBuilt.noteCount} nota(s) · ${currentBuilt.pagesCovered} ${extracted.book.format === 'epub' ? 'seção(ões)' : 'página(s)'}`
-        : 'Nenhuma marcação encontrada neste livro ainda.';
+        ? 'Salvar página (.html)'
+        : (fmt === 'txt' ? 'Salvar texto (.txt)' : 'Salvar Markdown (.md)');
+      const unitTxt = extracted.book.format === 'epub' ? 'seção(ões)' : 'página(s)';
+      if (!hasContent) {
+        statsEl.textContent = 'Nenhuma marcação encontrada neste livro ainda.';
+      } else if (levelSel.value === 'essential' && currentBuilt.essentialCount < currentBuilt.itemCount) {
+        statsEl.textContent = `${currentBuilt.essentialCount} ideias principais (de ${currentBuilt.itemCount} marcações) · ${currentBuilt.pagesCovered} ${unitTxt}`;
+      } else {
+        statsEl.textContent = `${currentBuilt.highlightCount} marcação(ões)${currentBuilt.noteCount ? ' · ' + currentBuilt.noteCount + ' nota(s)' : ''} · ${currentBuilt.pagesCovered} ${unitTxt}`;
+      }
     }
 
+    tabBtns.forEach(btn => {
+      btn.onclick = () => {
+        currentFormat = btn.dataset.fmt || 'html';
+        tabBtns.forEach(b => b.classList.toggle('is-on', b === btn));
+        refreshSummary();
+      };
+    });
     groupSel.onchange = refreshSummary;
-    formatSel.onchange = refreshSummary;
     levelSel.onchange = refreshSummary;
     pagesChk.onchange = refreshSummary;
     notesChk.onchange = refreshSummary;
-    dedupeChk.onchange = refreshSummary;
     openBrowserBtn.onclick = () => currentBuilt?.html && openSummaryInBrowser(currentBuilt.html, b.title).catch(e => {
       if (typeof root.error === 'function') root.error(e);
     });
     copyBtn.onclick = () => currentBuilt && copySummaryText(currentBuilt.text);
-    exportBtn.onclick = () => currentBuilt && exportSummaryFile(currentBuilt, b.title, formatSel.value).catch(e => {
+    exportBtn.onclick = () => currentBuilt && exportSummaryFile(currentBuilt, b.title, currentFormat).catch(e => {
       if (typeof root.error === 'function') root.error(e);
     });
 
