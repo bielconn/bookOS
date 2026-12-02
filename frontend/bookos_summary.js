@@ -755,10 +755,9 @@
     if (!/[.!?…]["”’')\]]*$/.test(s)) {
       s = s.replace(/[,;:\-—–]+$/, '').trim();
       s = s.replace(/\s+\b(?:a|o|e|de|da|do|em|no|na|para|com|que|um|uma|uns|umas|por|como|se|é|ao|à)$/i, '').trim();
-      if (s && !/[.!?…]["”’')\]]*$/.test(s)) s += '…';
     }
     if (/^[a-záéíóúâêôãõç]/.test(s)) {
-      s = '…' + s;
+      s = s.charAt(0).toUpperCase() + s.slice(1);
     }
     return s;
   }
