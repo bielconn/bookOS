@@ -696,6 +696,90 @@ async function nativeExportVersionedCopy(b) {
     }
 }
 
+let externalOpenQueue = null;
+
+async function openBookFromPath(filePath) {
+    if (!isTauri || !filePath) return false;
+    if (typeof openBook !== 'function' || typeof books === 'undefined' || !Array.isArray(books)) {
+        externalOpenQueue = filePath;
+        return false;
+    }
+    try {
+        const meta = await tauriInvoke('get_file_metadata', { filePath });
+        if (!meta || !meta.path) return false;
+        const ext = meta.format === 'epub' ? 'epub' : 'pdf';
+        const targetNorm = normPath(meta.path);
+        const titleNorm = normBookTitle(meta.name);
+        let b = books.find(x =>
+            (x.path && normPath(x.path) === targetNorm) ||
+            ((x.format || 'pdf') === ext && normBookTitle(x.pdf?.name || x.title) === titleNorm && Number(x.size || 0) === Number(meta.size || 0))
+        );
+        if (b) {
+            b.path = meta.path;
+            b.size = meta.size;
+            b.lastModified = meta.last_modified;
+            hydrateBook(b);
+        } else {
+            b = {
+                id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : (Date.now() + '-' + Math.random()),
+                title: meta.name.replace(/\.(pdf|epub)$/i, ''),
+                format: ext,
+                path: meta.path,
+                size: meta.size,
+                lastModified: meta.last_modified,
+                sourceKey: meta.name + '|' + meta.size + '|' + meta.last_modified,
+                page: 1,
+                completed: false,
+                notes: [],
+                marks: [],
+                highlights: [],
+                epMarks: []
+            };
+            hydrateBook(b);
+            books.push(b);
+        }
+        await nativeSaveConfig();
+        await syncIndexedDB();
+        await openBook(b.id);
+        return true;
+    } catch (e) {
+        console.error('Erro ao abrir arquivo externo:', e);
+        if (typeof error === 'function') error(e);
+        return false;
+    }
+}
+
+async function consumePendingOpenBook(peekPathOnly) {
+    if (!isTauri) return null;
+    try {
+        const p = externalOpenQueue || await tauriInvoke('consume_pending_open_file');
+        externalOpenQueue = null;
+        if (!p) return null;
+        if (peekPathOnly) return p;
+        await openBookFromPath(p);
+        return p;
+    } catch (e) {
+        console.warn('Falha ao verificar arquivo pendente:', e);
+        return null;
+    }
+}
+
+async function openDefaultPdfSettings() {
+    if (!isTauri) return false;
+    try {
+        return await tauriInvoke('open_default_apps_settings');
+    } catch (e) {
+        if (typeof error === 'function') error(e);
+        return false;
+    }
+}
+
+if (isTauri && window.bookOSApi && typeof window.bookOSApi.on === 'function') {
+    window.bookOSApi.on('open-external-book', filePath => {
+        if (filePath) openBookFromPath(filePath);
+    });
+}
+
 // Exportação explícita para o escopo global (window)
 window.nativeInit = nativeInit;
 window.nativeSaveConfig = nativeSaveConfig;
@@ -705,3 +789,6 @@ window.nativeSavePDFAnnotations = nativeSavePDFAnnotations;
 window.nativeExportVersionedCopy = b=>nativeSavePDFAnnotations(b,true);
 window.cloneSerializableBook = cloneSerializableBook;
 window.deduplicateBooks = deduplicateBooks;
+window.openBookFromPath = openBookFromPath;
+window.consumePendingOpenBook = consumePendingOpenBook;
+window.openDefaultPdfSettings = openDefaultPdfSettings;

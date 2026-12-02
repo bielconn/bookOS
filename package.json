@@ -20,9 +20,28 @@
   "build": {
     "appId": "com.bookos.desktop",
     "productName": "BookOS",
+    "afterPack": "scripts/after-pack.js",
     "directories": {
       "output": "dist"
     },
+    "fileAssociations": [
+      {
+        "ext": "pdf",
+        "name": "BookOS.PDF",
+        "description": "Documento PDF (BookOS)",
+        "role": "Viewer",
+        "mimeType": "application/pdf",
+        "icon": "electron/assets/icon.ico"
+      },
+      {
+        "ext": "epub",
+        "name": "BookOS.EPUB",
+        "description": "Livro EPUB (BookOS)",
+        "role": "Viewer",
+        "mimeType": "application/epub+zip",
+        "icon": "electron/assets/icon.ico"
+      }
+    ],
     "win": {
       "target": [
         "nsis",
@@ -36,7 +55,8 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "BookOS"
+      "shortcutName": "BookOS",
+      "include": "build/installer.nsh"
     },
     "files": [
       "electron/**/*",

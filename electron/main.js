@@ -7,6 +7,41 @@ const { spawn } = require('child_process');
 
 let mainWindow = null;
 
+function extractBookArg(argv) {
+  for (const raw of (argv || []).slice(1)) {
+    if (!raw || typeof raw !== 'string' || raw.startsWith('-')) continue;
+    const cleaned = raw.replace(/^"(.*)"$/, '$1').trim();
+    if (!/\.(pdf|epub)$/i.test(cleaned)) continue;
+    try {
+      const resolved = path.resolve(cleaned);
+      if (fs.existsSync(resolved) && fs.statSync(resolved).isFile()) {
+        return resolved;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+let pendingOpenFilePath = extractBookArg(process.argv);
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+} else {
+  app.on('second-instance', (event, commandLine) => {
+    const filePath = extractBookArg(commandLine);
+    if (mainWindow) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.focus();
+    }
+    if (filePath) {
+      pendingOpenFilePath = filePath;
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('open-external-book', filePath);
+      }
+    }
+  });
+}
+
 function getAppDataDir() {
   const dir = path.join(app.getPath('userData'), 'BookOSData');
   if (!fs.existsSync(dir)) {
@@ -304,11 +339,23 @@ ipcMain.handle('open_summary_html', async (event, { html, defaultFileName }) => 
   return { path: tempPath };
 });
 
+ipcMain.handle('consume_pending_open_file', () => {
+  const filePath = pendingOpenFilePath;
+  pendingOpenFilePath = null;
+  return filePath;
+});
+
+ipcMain.handle('open_default_apps_settings', async () => {
+  await shell.openExternal('ms-settings:defaultapps');
+  return true;
+});
+
 // -------------------------------------------------------------
 // APP LIFECYCLE
 // -------------------------------------------------------------
 
 app.whenReady().then(() => {
+  if (!gotSingleInstanceLock) return;
   createWindow();
 
   app.on('activate', () => {
