@@ -14,11 +14,15 @@ Navegue pelas capas e retome a leitura de onde parou.
 
 ### Leitura e Meu caderno
 
-A linha em vermelho acompanha o texto sob o cursor. Use o Caderno para consultar anotações, resumos e páginas salvas sem sair do livro.
+**Leia sem perder a linha.** A linha sob o cursor fica vermelha para guiar seu olhar. Se você desviar a atenção, fica mais fácil encontrar onde parou e retomar a leitura no seu ritmo.
+
+Use o Caderno para consultar anotações, resumos e páginas salvas sem sair do livro.
 
 ![O cursor passa pelas linhas do PDF e a linha sob o cursor fica vermelha, com o Caderno aberto na lateral](docs/images/foco-de-leitura.gif)
 
 *Demonstração animada do foco de leitura com um livro de exemplo.*
+
+**O que a pesquisa mostrou.** Algumas réguas digitais ajudaram leitores com dislexia a ler mais rápido. Em um estudo com destaque sob o cursor, mais parecido com o BookOS, a velocidade foi semelhante à do texto sem destaque. [Niklaus et al. (2023)](https://doi.org/10.1145/3544548.3581367) · [Vatány et al. (2026)](https://doi.org/10.34314/8j37se94)
 
 ## Comece a ler
 
