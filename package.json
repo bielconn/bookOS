@@ -60,8 +60,15 @@
     },
     "files": [
       "electron/**/*",
+      "!electron/assets/BookOSEpubThumb.dll",
       "frontend/**/*",
       "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "electron/assets/BookOSEpubThumb.dll",
+        "to": "BookOSEpubThumb.dll"
+      }
     ]
   }
 }
