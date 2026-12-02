@@ -117,7 +117,7 @@
       }
       if (item.kind === 'note') {
         const norm = normalizeForCompare(item.text);
-        const dup = out.some(x => x.kind === 'note' && x.page === item.page && normalizeForCompare(x.text) === norm);
+        const dup = out.some(x => x.kind === 'note' && x.source === item.source && x.page === item.page && normalizeForCompare(x.text) === norm && normalizeForCompare(x.quote) === normalizeForCompare(item.quote));
         if (!dup) out.push(item);
         continue;
       }
@@ -251,6 +251,52 @@
     return pageText.slice(start, end);
   }
 
+  function attachQuotedNotes(items) {
+    const marks = new Map();
+    const markKey = (page, text) => page + ':' + normalizeForCompare(text).normalize('NFC');
+    for (const item of items) {
+      if (item.kind !== 'highlight') continue;
+      const key = markKey(item.page, item.text);
+      if (marks.has(key)) marks.set(key, null);
+      else marks.set(key, item);
+    }
+
+    const result = [];
+    for (const item of items) {
+      const quote = item.kind === 'note' ? cleanHighlightText(item.quote, false) : '';
+      if (!quote) {
+        result.push(item);
+        continue;
+      }
+
+      const key = markKey(item.page, quote);
+      const mark = marks.get(key);
+      if (mark) {
+        if (!mark.note) mark.note = item.text;
+        else if (!mark.note.split('\n\n').includes(item.text)) mark.note += '\n\n' + item.text;
+        continue;
+      }
+
+      // Older quoted notes may have no separately saved highlight.
+      const color = COLOR_META.yellow;
+      const passage = {
+        ...item,
+        kind: 'highlight',
+        source: 'quoted-note',
+        color: color.hex,
+        colorKey: color.key,
+        colorLabel: color.label,
+        text: quote,
+        rawText: item.quote,
+        quote: '',
+        note: item.text
+      };
+      marks.set(key, passage);
+      result.push(passage);
+    }
+    return result;
+  }
+
   function extractTextForAnnotation(a, tcItems, fullPageText) {
     const boxes = [];
     if (Array.isArray(a.quadPoints) && a.quadPoints.length >= 8) {
@@ -375,6 +421,35 @@
     const rawItems = [];
     let outline = [];
     let order = 0;
+    const finalize = () => {
+      const deduped = dedupeItems(rawItems);
+      if (!opts.linkQuotedNotes) return buildExtractedResult(b, deduped, rawItems, outline);
+      const link = items => attachQuotedNotes(items.map(item => ({ ...item })));
+      return buildExtractedResult(b, dedupeItems(link(deduped)), link(rawItems), outline);
+    };
+    function addSavedPages() {
+      for (const savedPage of b.marks || []) {
+        const page = Number(savedPage);
+        if (!Number.isInteger(page) || page < 1) continue;
+        const unit = b.format === 'epub' ? 'Seção' : 'Página';
+        rawItems.push({
+          id: 'bm-' + order,
+          kind: 'bookmark',
+          source: 'bookmark',
+          page,
+          y: 1.08,
+          color: '#79b9ff',
+          colorKey: 'other',
+          colorLabel: 'Marcador',
+          text: unit + ' salva como referência (' + page + ')',
+          rawText: '',
+          note: '',
+          _order: order++
+        });
+      }
+    }
+    function addPersonal(){for(const n of b.personalSummaries||[]){if(!n.text?.trim())continue;rawItems.push({id:'personal-'+order,kind:'note',source:'personal-summary',page:Number(n.page)||1,y:1.06,color:COLOR_META.note.hex,colorKey:'note',colorLabel:'Resumo pessoal',text:n.text,rawText:n.text,note:'',sectionTitle:n.title,sectionPage:Number(n.page)||1,_order:order++});}}
+
 
     if (b.format === 'epub') {
       const cfiCompare = typeof root.ePub?.CFI === 'function'
@@ -417,14 +492,16 @@
           colorLabel: 'Nota',
           text,
           rawText: n.text || '',
+          quote: n.quote || '',
           note: '',
           _order: order++
         });
       }
 
+      addPersonal();
+      addSavedPages();
       rawItems.sort((a, c) => compareItems(a, c, cfiCompare));
-      const deduped = dedupeItems(rawItems);
-      return buildExtractedResult(b, deduped, rawItems, outline);
+      return finalize();
     }
 
     // PDF book
@@ -514,39 +591,23 @@
         colorLabel: 'Nota',
         text,
         rawText: n.text || '',
+        quote: n.quote || '',
         note: '',
         _order: order++
       });
     }
 
-    for (const p of b.marks || []) {
-      const pg = Number(p) || 0;
-      if (!pg) continue;
-      rawItems.push({
-        id: 'bm-' + order,
-        kind: 'bookmark',
-        source: 'bookmark',
-        page: pg,
-        y: 1.08,
-        color: '#79b9ff',
-        colorKey: 'other',
-        colorLabel: 'Marcador',
-        text: 'Página marcada como referência (' + pg + ')',
-        rawText: '',
-        note: '',
-        _order: order++
-      });
-    }
-
+    addSavedPages();
+    addPersonal();
     rawItems.sort((a, c) => compareItems(a, c, null));
     for (const it of rawItems) {
+      if(it.source === "personal-summary") continue;
       const sec = findSectionForPage(outline, it.page);
       it.sectionTitle = sec ? sec.title : '';
       it.sectionPage = sec ? sec.page : 0;
     }
 
-    const deduped = dedupeItems(rawItems);
-    return buildExtractedResult(b, deduped, rawItems, outline);
+    return finalize();
   }
 
   function isSafeImageDataUrl(val) {
@@ -697,7 +758,12 @@
         lastPage = it.page;
         continue;
       }
-      if (it.kind === 'bookmark') continue;
+      if (it.kind === 'bookmark') {
+        flushPara();
+        blocks.push({ kind: 'para', parts: [{ sentence: it.text + '.', item: it }] });
+        lastPage = it.page;
+        continue;
+      }
 
       if (lastPage !== null && it.page - lastPage > 2 && paragraph.length >= 2) {
         flushPara();
@@ -1046,7 +1112,7 @@
       ? `<div class="lp-nav-block">
           <div class="lp-side-label">Capítulos & Seções</div>
           <nav class="lp-toc-nav" aria-label="Sumário">
-            ${enrichedGroups.map(g => `<a href="#sec-${g.idx}" class="lp-toc-link"><span class="lp-num">${g.num}</span><span class="lp-toc-txt">${escHtml(g.title)}</span><span class="lp-toc-cnt">${g.essentialSet.size}/${g.items.length}</span></a>`).join('')}
+            ${enrichedGroups.map(g => `<button type="button" data-section="sec-${g.idx}" class="lp-toc-link"><span class="lp-num">${g.num}</span><span class="lp-toc-txt">${escHtml(g.title)}</span><span class="lp-toc-cnt">${g.essentialSet.size}/${g.items.length}</span></button>`).join('')}
           </nav>
         </div>`
       : '';
@@ -1172,7 +1238,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 .lp-chip span{opacity:.75;font-weight:500}
 .lp-nav-block{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:14px;overflow:hidden;display:flex;flex-direction:column;min-height:0}
 .lp-toc-nav{display:flex;flex-direction:column;gap:3px;overflow-y:auto;max-height:46vh;padding-right:2px}
-.lp-toc-link{display:flex;align-items:center;gap:8px;text-decoration:none;color:#334155;padding:6px 7px;border-radius:8px;font-size:12.5px;line-height:1.3}
+.lp-toc-link{width:100%;border:0;background:transparent;text-align:left;cursor:pointer;font-family:inherit;display:flex;align-items:center;gap:8px;text-decoration:none;color:#334155;padding:6px 7px;border-radius:8px;font-size:12.5px;line-height:1.3}
 .lp-toc-link:hover{background:#f1f5f9;color:#0f172a}
 .lp-num{flex:none;font:700 10.5px/1 system-ui;color:#64748b;background:#f1f5f9;padding:3px 6px;border-radius:6px}
 .lp-toc-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -1290,6 +1356,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
   var printBtn = document.getElementById('lpPrintBtn');
   var noMatch = document.getElementById('lpNoMatch');
   var execSec = document.getElementById('sec-exec');
+  document.querySelectorAll('.lp-toc-link[data-section]').forEach(function(btn){btn.addEventListener('click',function(e){e.preventDefault();var target=document.getElementById(btn.getAttribute('data-section'));if(target)target.scrollIntoView({block:'start',behavior:'smooth'});});});
   var activeColor = 'all';
   var density = '${isEssentialDefault ? 'essential' : 'full'}';
 
@@ -1375,6 +1442,64 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 </html>`;
   }
 
+  function buildCleanSummaryHtml(book, groups, opts) {
+    const author = String(book.author || '').trim();
+    let title = String(book.title || 'Livro').trim();
+    for (const separator of [' - ', ' – ', ' — ']) {
+      const suffix = separator + author;
+      if (author && title.toLowerCase().endsWith(suffix.toLowerCase())) {
+        title = title.slice(0, -suffix.length).trim() || title;
+        break;
+      }
+    }
+    const paragraphs = text => String(text || '').trim().split(/\n\s*\n/).filter(Boolean)
+      .map(part => `<p>${escHtml(part).replace(/\r?\n/g, '<br>')}</p>`).join('');
+    const location = item => {
+      const label = formatLocationLabel(item, book.format === 'epub', opts.includePages);
+      return label ? `<small>${escHtml(label)}</small>` : '';
+    };
+    const sections = groups.map(group => {
+      const passages = [];
+      const personalSummaries = [];
+      const annotations = [];
+      const bookmarks = [];
+      for (const item of group.items) {
+        if (item.kind === 'bookmark') {
+          bookmarks.push(`<li>${escHtml(item.text)}</li>`);
+        } else if (item.kind === 'note') {
+          if (item.source === 'personal-summary') {
+            const label = item.sectionTitle && item.sectionTitle !== group.title ? item.sectionTitle : '';
+            personalSummaries.push(`<div class="reflection">${label ? `<h4>${escHtml(label)}</h4>` : ''}${paragraphs(item.text)}${location(item)}</div>`);
+          } else {
+            annotations.push(`<div class="reflection">${paragraphs(item.text)}${location(item)}</div>`);
+          }
+        } else {
+          const color = COLOR_META[item.colorKey]?.hex || '#c9a125';
+          const note = opts.includeNotes ? item.note : '';
+          const lead = note ? `<div class="mark-lead">${paragraphs(note)}</div>` : '';
+          passages.push(`<div class="marked-passage">${lead}<blockquote style="--mark:${color}">${paragraphs(item.text)}${location(item)}</blockquote></div>`);
+        }
+      }
+      const showHeading = group.showHeadingInText && Array.isArray(group.items) &&
+        !['Marcações em ordem de leitura', 'Resumo em leitura contínua'].includes(group.title);
+      return `<section>${showHeading ? `<h2>${escHtml(group.title)}</h2>` : ''}${passages.join('')}${personalSummaries.length ? `<h3>Meu resumo</h3>${personalSummaries.join('')}` : ''}${annotations.length ? `<h3>Anotações</h3>${annotations.join('')}` : ''}${bookmarks.length ? `<h3>Salvos</h3><ul>${bookmarks.join('')}</ul>` : ''}</section>`;
+    }).join('');
+
+    return `<!doctype html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escHtml(title)}</title><style>
+      :root{color-scheme:light;background:#f9f7f2;color:#111927;font:15px/1.65 "Segoe UI",system-ui,sans-serif}
+      *{box-sizing:border-box}body{margin:0}main{max-width:820px;margin:auto;padding:22px clamp(16px,4vw,36px) 32px;overflow-wrap:anywhere}
+      header{text-align:center;border-bottom:1px solid #dedbd4;padding:0 0 20px;margin-bottom:20px}
+      h1{font-size:clamp(24px,5vw,38px);font-weight:650;line-height:1.18;letter-spacing:-.025em;margin:0}
+      header p{color:#536174;margin:10px 0 0}section+section{margin-top:26px}h2,h3,h4{line-height:1.3;margin:0 0 10px;font-weight:650}
+      h2{font-size:clamp(21px,3.5vw,27px)}h3{font-size:21px;margin-top:17px}h4{font-size:16px;margin-bottom:4px}
+      p{margin:0 0 9px}p:last-child{margin-bottom:0}blockquote{margin:0 0 12px;padding:7px 0 7px 12px;border-left:3px solid var(--mark);font-style:italic}
+      .marked-passage{margin:0 0 13px}.marked-passage blockquote{margin-bottom:0}.mark-lead{margin:0 0 4px 15px;color:#263951;font-size:13px;line-height:1.5;break-after:avoid}.mark-lead p{font-weight:600}.mark-lead p+p{margin-top:4px}
+      small{display:block;color:#536174;font-size:12px;font-style:normal;margin-top:2px}.reflection+.reflection{margin-top:12px}ul{margin:0;padding-left:19px}.empty{color:#536174}
+      @media print{@page{margin:18mm}:root{background:white;color:#111}main{max-width:none;padding:0}h2,h3,h4{break-after:avoid}blockquote{border-color:#737373}}
+    </style></head><body><main><header><h1>${escHtml(title)}</h1>${author ? `<p>${escHtml(author)}</p>` : ''}</header>${sections || '<p class="empty">Nenhum item corresponde aos filtros selecionados.</p>'}</main></body></html>`;
+  }
+
+
   function buildBookSummary(extracted, options) {
     const opts = Object.assign({
       colorFilter: 'all',
@@ -1383,7 +1508,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
       level: 'full',
       includePages: true,
       includeNotes: true,
-      includeBookmarks: false,
+      includeBookmarks: true,
       dedupe: true
     }, options || {});
 
@@ -1393,7 +1518,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 
     const filtered = baseItems.filter(it => {
       if (it.kind === 'bookmark' && !opts.includeBookmarks) return false;
-      if (it.kind === 'note' && !opts.includeNotes) return false;
+      if (it.kind === 'note' && !opts.includeNotes && !(opts.cleanVisual && it.source === 'personal-summary')) return false;
       if (opts.colorFilter === 'all') return true;
       if (opts.colorFilter === 'notes') return it.kind === 'note' || !!it.note;
       return it.kind === 'highlight' && it.colorKey === opts.colorFilter;
@@ -1405,10 +1530,10 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const colorCounts = computeColorCounts(baseItems, opts.includeBookmarks);
     const groups = groupFilteredItems(extracted, filtered, opts);
     const tf = buildTermFreq(filtered);
-    const essentialGroups = opts.groupBy !== 'flow'
+    const essentialGroups = (opts.cleanVisual || opts.groupBy !== 'flow')
       ? groups.map(g => {
           const ess = selectEssentialIndices(g.items, tf, 0.38);
-          return { ...g, items: g.items.filter((_, idx) => ess.has(idx)) };
+          return { ...g, items: g.items.filter((item, idx) => item.kind !== 'highlight' || ess.has(idx)) };
         })
       : groups;
     const essentialCount = essentialGroups.reduce((sum, g) => sum + g.items.length, 0);
@@ -1438,6 +1563,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     }
 
     function pushItemBullet(it) {
+      if(it.source==='personal-summary'){lines.push((isMd?'**Resumo pessoal — ':'Resumo pessoal — ')+it.sectionTitle+(isMd?'**':'')+'\n'+it.text+'\n');return;}
       const cleanTxt = opts.level === 'essential' ? polishSummaryExcerpt(it.text) : cleanFootnoteArtifacts(it.text);
       const loc = formatLocationLabel(it, isEpub, opts.includePages);
       const locSuffix = loc ? ' (' + loc + ')' : '';
@@ -1500,7 +1626,9 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     }
 
     const html = opts.format === 'html'
-      ? buildLandingPageHtml(extracted, filtered, groups, { highlightCount, noteCount, pagesCovered: pagesSet.size, colorCounts }, opts)
+      ? (opts.cleanVisual
+        ? buildCleanSummaryHtml(extracted.book || {}, textGroups, opts)
+        : buildLandingPageHtml(extracted, filtered, groups, { highlightCount, noteCount, pagesCovered: pagesSet.size, colorCounts }, opts))
       : '';
 
     return {
@@ -1531,8 +1659,10 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 
   function closeSummaryModal() {
     if (modalEl) {
-      modalEl.remove();
+      const dialog = modalEl;
       modalEl = null;
+      dialog.close();
+      dialog.remove();
     }
   }
 
@@ -1544,17 +1674,26 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
         return true;
       }
     } catch {}
-    const ta = modalEl?.querySelector('#summaryPreview');
-    if (ta) {
-      ta.focus();
-      ta.select();
-      const ok = document.execCommand('copy');
-      if (ok && typeof root.showToast === 'function') {
-        root.showToast('Resumo copiado para a área de transferência.', 'success', 2600);
-        return true;
+    if (modalEl) {
+      const dialog = modalEl;
+      const previousFocus = document.activeElement;
+      const field = document.createElement('textarea');
+      field.value = text;
+      field.readOnly = true;
+      field.style.cssText = 'position:fixed;inset:0 auto auto 0;opacity:0;pointer-events:none';
+      dialog.append(field);
+      try {
+        field.select();
+        if (document.execCommand('copy')) {
+          root.showToast?.('Resumo copiado.', 'success', 2600);
+          return true;
+        }
+      } finally {
+        field.remove();
+        previousFocus?.focus();
       }
     }
-    if (typeof root.showToast === 'function') root.showToast('Não foi possível copiar automaticamente. Use Ctrl+C no campo de texto.', 'error', 3600);
+    root.showToast?.('Não foi possível copiar o resumo.', 'error', 3600);
     return false;
   }
 
@@ -1589,7 +1728,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const defaultFileName = slugFileName(title, 'html');
     if (root.isElectron && typeof root.universalInvoke === 'function') {
       await root.universalInvoke('open_summary_html', { html, defaultFileName });
-      if (typeof root.showToast === 'function') root.showToast('Landing Page aberta no navegador.', 'success', 2600);
+      if (typeof root.showToast === 'function') root.showToast('Resumo aberto no navegador.', 'success', 2600);
       return;
     }
     const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
@@ -1600,215 +1739,134 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 
   async function openBookSummary(bookOrId) {
     const state = getAppState();
-    const list = Array.isArray(state.books) ? state.books : [];
-    const b = (bookOrId && typeof bookOrId === 'object')
-      ? bookOrId
-      : (bookOrId ? list.find(x => x.id === bookOrId) : state.active);
+    const b = bookOrId && typeof bookOrId === 'object' ? bookOrId
+      : bookOrId ? state.books?.find(book => book.id === bookOrId) : state.active;
     if (!b) {
-      if (typeof root.showToast === 'function') root.showToast('Selecione um livro primeiro.', 'info', 2500);
+      root.showToast?.('Selecione um livro primeiro.', 'info', 2500);
       return;
     }
 
     closeSummaryModal();
-    const esc = typeof root.esc === 'function'
-      ? root.esc
-      : (s => String(s ?? '').replace(/[&<>"']/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[m])));
-
-    const showAuthor = !!(b.author && !String(b.title || '').toLowerCase().includes(String(b.author).toLowerCase()));
-
-    modalEl = document.createElement('div');
-    modalEl.className = 'summary-backdrop';
-    modalEl.innerHTML = `
-      <div class="summary-modal is-landing" role="dialog" aria-modal="true" aria-label="Resumo do livro">
-        <div class="summary-head">
-          <div>
-            <h2>Resumo do livro</h2>
-            <p class="summary-sub">${esc(b.title)}${showAuthor ? ' · ' + esc(b.author) : ''}</p>
+    const dialog = document.createElement('dialog');
+    modalEl = dialog;
+    dialog.className = 'summary-reader';
+    dialog.setAttribute('aria-labelledby', 'summaryReaderTitle');
+    const icon = path => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${path}</svg>`;
+    dialog.innerHTML = `
+      <div class="summary-reader-shell">
+        <header class="summary-reader-bar">
+          <h2 id="summaryReaderTitle">${icon('<path d="M12 6c-2.5-2-6-2.5-9-1v13c3-1.5 6.5-1 9 1 2.5-2 6-2.5 9-1V5c-3-1.5-6.5-1-9 1v13"/>')}Resumo</h2>
+          <div class="summary-reader-actions">
+            <details class="summary-reader-menu">
+              <summary title="Ajustes" aria-label="Ajustes">${icon('<path d="M4 7h7m4 0h5M4 17h3m4 0h9"/><circle cx="13" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>')}</summary>
+              <div class="summary-reader-options">
+                <label>Exibir<select id="sumLevel"><option value="essential">Essencial</option><option value="full">Completo</option></select></label>
+                <label>Agrupar<select id="sumGroup"><option value="chapter">Por capítulo</option><option value="page">Por página</option><option value="color">Por cor</option><option value="flow">Ordem de leitura</option></select></label>
+                <label>Filtrar<select id="sumColor"><option value="all">Todos os itens</option></select></label>
+                <label><input id="sumPages" type="checkbox"> Mostrar localização</label>
+                <label><input id="sumNotes" type="checkbox" checked> Incluir notas</label>
+              </div>
+            </details>
+            <button type="button" id="sumClose" title="Fechar (Esc)" aria-label="Fechar" autofocus>${icon('<path d="m6 6 12 12M18 6 6 18"/>')}</button>
           </div>
-          <button type="button" class="summary-close" title="Fechar (Esc)" aria-label="Fechar">×</button>
-        </div>
-        <div class="summary-controls">
-          <div class="sum-tabs" id="sumTabs" role="tablist" aria-label="Formato do resumo">
-            <button type="button" role="tab" data-fmt="html" class="is-on">Página visual</button>
-            <button type="button" role="tab" data-fmt="txt">Texto limpo</button>
-            <button type="button" role="tab" data-fmt="markdown">Markdown</button>
-          </div>
-          <div class="summary-ctrl-group">
-            <label>Tamanho
-              <select id="sumLevel">
-                <option value="essential">Só o essencial</option>
-                <option value="full">Todas as marcações</option>
-              </select>
-            </label>
-            <label>Agrupar
-              <select id="sumGroup">
-                <option value="chapter">Por capítulo</option>
-                <option value="page">Por página</option>
-                <option value="color">Por cor</option>
-                <option value="flow">Texto corrido</option>
-              </select>
-            </label>
-            <label class="sum-check"><input id="sumPages" type="checkbox" checked> Páginas</label>
-            <label class="sum-check" id="sumNotesWrap"><input id="sumNotes" type="checkbox" checked> Notas</label>
-          </div>
-        </div>
-        <div class="summary-meta-bar">
-          <div class="summary-colors" id="sumColors"></div>
-          <div class="summary-stats" id="sumStats">Preparando o resumo do livro...</div>
-        </div>
-        <textarea id="summaryPreview" readonly spellcheck="false" placeholder="Carregando marcações..." hidden></textarea>
-        <iframe id="summaryHtmlPreview" sandbox="allow-scripts" title="Resumo visual do livro"></iframe>
-        <div class="summary-foot">
-          <button type="button" id="sumOpenBrowserBtn" class="sum-primary" disabled>Abrir em tela cheia</button>
-          <button type="button" id="sumCopyBtn" disabled>Copiar texto</button>
-          <button type="button" id="sumExportBtn" disabled>Salvar página (.html)</button>
-        </div>
+        </header>
+        <div id="sumStatus" class="summary-reader-status" role="status">Preparando o resumo…</div>
+        <iframe id="summaryHtmlPreview" sandbox="allow-same-origin allow-modals" title="Resumo do livro" hidden></iframe>
+        <footer class="summary-reader-actions">
+          <button type="button" id="sumCopy" title="Copiar texto" aria-label="Copiar texto" disabled>${icon('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>')}</button>
+          <button type="button" id="sumPrint" title="Imprimir ou salvar PDF" aria-label="Imprimir ou salvar PDF" disabled>${icon('<path d="M7 8V4h10v4M7 17H4a1 1 0 0 1-1-1v-5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v5a1 1 0 0 1-1 1h-3M7 14h10v6H7zM17 12h1"/>')}</button>
+          <details class="summary-reader-menu">
+            <summary title="Exportar" aria-label="Exportar">${icon('<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>')}</summary>
+            <div class="summary-reader-options summary-reader-export">
+              <button type="button" data-format="html" disabled>Salvar HTML</button>
+              <button type="button" data-format="txt" disabled>Salvar TXT</button>
+              <button type="button" data-format="markdown" disabled>Salvar Markdown</button>
+              <button type="button" id="sumBrowser" disabled>Abrir no navegador</button>
+            </div>
+          </details>
+        </footer>
       </div>`;
 
-    document.body.append(modalEl);
+    const find = selector => dialog.querySelector(selector);
+    const frame = find('#summaryHtmlPreview');
+    const status = find('#sumStatus');
+    const print = find('#sumPrint');
+    const copy = find('#sumCopy');
+    const browser = find('#sumBrowser');
+    const level = find('#sumLevel');
+    const group = find('#sumGroup');
+    const color = find('#sumColor');
+    const pages = find('#sumPages');
+    const notes = find('#sumNotes');
+    const exports = [...dialog.querySelectorAll('[data-format]')];
+    const menus = [...dialog.querySelectorAll('.summary-reader-menu')];
+    let extracted;
+    let built;
 
-    const onKeyDown = e => {
-      if (e.key === 'Escape') {
-        closeSummaryModal();
-        document.removeEventListener('keydown', onKeyDown);
-      }
-    };
-    document.addEventListener('keydown', onKeyDown);
-
-    const destroyModal = () => {
-      document.removeEventListener('keydown', onKeyDown);
-      closeSummaryModal();
-    };
-    modalEl.querySelector('.summary-close').onclick = destroyModal;
-    modalEl.addEventListener('click', e => {
-      if (e.target === modalEl) destroyModal();
-    });
-
-    const modalCard = modalEl.querySelector('.summary-modal');
-    const statsEl = modalEl.querySelector('#sumStats');
-    const previewEl = modalEl.querySelector('#summaryPreview');
-    const htmlFrameEl = modalEl.querySelector('#summaryHtmlPreview');
-    const colorsEl = modalEl.querySelector('#sumColors');
-    const openBrowserBtn = modalEl.querySelector('#sumOpenBrowserBtn');
-    const copyBtn = modalEl.querySelector('#sumCopyBtn');
-    const exportBtn = modalEl.querySelector('#sumExportBtn');
-    const tabBtns = Array.from(modalEl.querySelectorAll('#sumTabs button'));
-    const groupSel = modalEl.querySelector('#sumGroup');
-    const levelSel = modalEl.querySelector('#sumLevel');
-    const pagesChk = modalEl.querySelector('#sumPages');
-    const notesChk = modalEl.querySelector('#sumNotes');
-    const notesWrap = modalEl.querySelector('#sumNotesWrap');
-
-    let currentFormat = 'html';
-    let colorFilter = 'all';
-    let extracted = null;
-    let currentBuilt = null;
-
-    function renderColorButtons(counts) {
-      const defs = [
-        { key: 'all', label: 'Todas', dot: '' },
-        { key: 'yellow', label: 'Amarelo', dot: '#ffdf35' },
-        { key: 'green', label: 'Verde', dot: '#65dc78' },
-        { key: 'blue', label: 'Azul', dot: '#55aaff' },
-        { key: 'red', label: 'Vermelho', dot: '#ff5757' },
-        { key: 'notes', label: 'Notas', dot: '#a78bfa' }
-      ];
-      const activeCats = defs.filter(d => d.key !== 'all' && (counts[d.key] || 0) > 0);
-      colorsEl.replaceChildren();
-      if (activeCats.length <= 1) return;
-      for (const d of defs) {
-        const count = counts[d.key] || 0;
-        if (d.key !== 'all' && count === 0) continue;
-        const btn = document.createElement('button');
-        btn.type = 'button';
-        btn.className = 'sum-chip' + (colorFilter === d.key ? ' is-on' : '');
-        btn.innerHTML = (d.dot ? `<i style="background:${d.dot}"></i>` : '') + `${esc(d.label)} <span>${count}</span>`;
-        btn.onclick = () => {
-          colorFilter = d.key;
-          refreshSummary();
-        };
-        colorsEl.append(btn);
-      }
-    }
-
-    function refreshSummary() {
-      if (!extracted) return;
-      const fmt = currentFormat;
-      const isHtml = fmt === 'html';
-      currentBuilt = buildBookSummary(extracted, {
-        colorFilter,
-        groupBy: groupSel.value,
-        format: fmt,
-        level: levelSel.value,
-        includePages: pagesChk.checked,
-        includeNotes: notesChk.checked,
-        dedupe: true
+    function summary(format) {
+      return buildBookSummary(extracted, {
+        format, cleanVisual: true, level: level.value, groupBy: group.value,
+        colorFilter: color.value, includePages: pages.checked, includeNotes: notes.checked
       });
-      if (notesWrap) {
-        notesWrap.hidden = (currentBuilt.colorCounts.notes || 0) === 0;
-      }
-      renderColorButtons(currentBuilt.colorCounts);
-      previewEl.value = currentBuilt.text;
-      previewEl.hidden = isHtml;
-      htmlFrameEl.hidden = !isHtml;
-      modalCard.classList.toggle('is-landing', isHtml);
-      if (isHtml) {
-        htmlFrameEl.srcdoc = currentBuilt.html || '';
-      } else {
-        htmlFrameEl.removeAttribute('srcdoc');
-      }
-      const hasContent = currentBuilt.itemCount > 0;
-      copyBtn.disabled = !hasContent;
-      exportBtn.disabled = !hasContent;
-      openBrowserBtn.hidden = !isHtml;
-      openBrowserBtn.disabled = !hasContent;
-      copyBtn.classList.toggle('sum-primary', !isHtml);
-      exportBtn.textContent = isHtml
-        ? 'Salvar página (.html)'
-        : (fmt === 'txt' ? 'Salvar texto (.txt)' : 'Salvar Markdown (.md)');
-      const unitTxt = extracted.book.format === 'epub' ? 'seção(ões)' : 'página(s)';
-      if (!hasContent) {
-        statsEl.textContent = 'Nenhuma marcação encontrada neste livro ainda.';
-      } else if (levelSel.value === 'essential' && currentBuilt.essentialCount < currentBuilt.itemCount) {
-        statsEl.textContent = `${currentBuilt.essentialCount} ideias principais (de ${currentBuilt.itemCount} marcações) · ${currentBuilt.pagesCovered} ${unitTxt}`;
-      } else {
-        statsEl.textContent = `${currentBuilt.highlightCount} marcação(ões)${currentBuilt.noteCount ? ' · ' + currentBuilt.noteCount + ' nota(s)' : ''} · ${currentBuilt.pagesCovered} ${unitTxt}`;
-      }
     }
 
-    tabBtns.forEach(btn => {
-      btn.onclick = () => {
-        currentFormat = btn.dataset.fmt || 'html';
-        tabBtns.forEach(b => b.classList.toggle('is-on', b === btn));
-        refreshSummary();
-      };
-    });
-    groupSel.onchange = refreshSummary;
-    levelSel.onchange = refreshSummary;
-    pagesChk.onchange = refreshSummary;
-    notesChk.onchange = refreshSummary;
-    openBrowserBtn.onclick = () => currentBuilt?.html && openSummaryInBrowser(currentBuilt.html, b.title).catch(e => {
-      if (typeof root.error === 'function') root.error(e);
-    });
-    copyBtn.onclick = () => currentBuilt && copySummaryText(currentBuilt.text);
-    exportBtn.onclick = () => currentBuilt && exportSummaryFile(currentBuilt, b.title, currentFormat).catch(e => {
-      if (typeof root.error === 'function') root.error(e);
-    });
+    function refresh() {
+      if (!extracted || modalEl !== dialog) return;
+      built = summary('html');
+      print.disabled = true;
+      frame.srcdoc = built.html;
+      frame.hidden = false;
+      status.hidden = true;
+      for (const button of [copy, browser, ...exports]) button.disabled = !built.itemCount;
+    }
 
+    const report = error => root.error?.(error);
+    frame.addEventListener('load', () => {
+      if (!built || frame.hidden || modalEl !== dialog) return;
+      print.disabled = !built.itemCount;
+      frame.contentDocument?.addEventListener('keydown', event => {
+        if (event.key === 'Escape') closeSummaryModal();
+      });
+    });
+    find('#sumClose').onclick = closeSummaryModal;
+    dialog.addEventListener('cancel', event => { event.preventDefault(); closeSummaryModal(); });
+    dialog.addEventListener('keydown', event => event.stopPropagation());
+    dialog.addEventListener('click', event => {
+      if (event.target === dialog) closeSummaryModal();
+      for (const menu of menus) if (!menu.contains(event.target)) menu.open = false;
+    });
+    for (const control of [level, group, color, pages, notes]) control.onchange = refresh;
+    copy.onclick = () => copySummaryText(summary('txt').text);
+    print.onclick = () => frame.contentWindow?.print();
+    browser.onclick = () => openSummaryInBrowser(built.html, b.title).catch(report);
+    for (const button of exports) {
+      button.onclick = () => {
+        button.closest('details').open = false;
+        const format = button.dataset.format;
+        exportSummaryFile(format === 'html' ? built : summary(format), b.title, format).catch(report);
+      };
+    }
+
+    document.body.append(dialog);
+    dialog.showModal();
     try {
       extracted = await extractBookAnnotations(b, {
+        linkQuotedNotes: true,
         onProgress: (done, total) => {
-          if (modalEl) statsEl.textContent = `Lendo marcações do arquivo (${done}/${total})...`;
+          if (modalEl === dialog) status.textContent = `Lendo marcações (${done}/${total})…`;
         }
       });
-      if (!modalEl) return;
-      refreshSummary();
-    } catch (e) {
-      if (modalEl) {
-        statsEl.textContent = 'Erro ao extrair marcações: ' + (e?.message || e);
+      if (modalEl !== dialog) return;
+      const counts = computeColorCounts(extracted.items, true);
+      for (const [key, label] of [['yellow', 'Amarelo'], ['green', 'Verde'], ['blue', 'Azul'], ['red', 'Vermelho'], ['other', 'Outras cores'], ['notes', 'Notas']]) {
+        if (counts[key]) color.add(new Option(label, key));
       }
+      refresh();
+    } catch (error) {
+      if (modalEl === dialog) status.textContent = 'Erro ao extrair marcações. ' + (error?.message || error);
     }
   }
+
 
   const api = {
     classifyColor,
