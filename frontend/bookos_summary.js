@@ -720,20 +720,294 @@
     return blocks;
   }
 
+  const STOPWORDS = new Set([
+    'a','o','as','os','um','uma','uns','umas','de','do','da','dos','das','em','no','na','nos','nas',
+    'por','pelo','pela','pelos','pelas','para','com','sem','sob','sobre','entre','ate','até','apos','após',
+    'e','ou','mas','porem','porém','contudo','todavia','entanto','porque','pois','como','quando','onde',
+    'que','quem','qual','quais','cujo','cuja','se','caso','embora','conforme','segundo','enquanto',
+    'nao','não','sim','ja','já','mais','menos','muito','muita','muitos','muitas','pouco','pouca','bem','mal',
+    'tambem','também','ainda','sempre','nunca','tudo','nada','todo','toda','todos','todas','outro','outra',
+    'outros','outras','mesmo','mesma','proprio','próprio','propria','própria','tal','tais','cada','algum',
+    'alguma','alguns','algumas','nenhum','nenhuma','certo','certa','esse','essa','esses','essas','este',
+    'esta','estes','estas','isso','isto','aquilo','aquele','aquela','aqueles','aquelas','ele','ela','eles',
+    'elas','eu','tu','nos','nós','vos','vós','voce','você','voces','vocês','meu','minha','meus','minhas',
+    'seu','sua','seus','suas','nosso','nossa','nossos','nossas','deles','delas','dele','dela','lhe','lhes',
+    'ser','sao','são','eh','é','foi','era','eram','seja','sejam','seria','sera','será','for','forem','fosse',
+    'estar','esta','está','estao','estão','estava','estavam','esteve','ter','tem','têm','tinha','tinham',
+    'teve','haver','ha','há','havia','fazer','faz','fez','pode','podem','podia','poder','vai','vao','vão',
+    'foi','sido','endo','ando','indo','ao','aos','à','às','num','numa','nuns','numas','dum','duma',
+    'the','and','for','that','with','this','from','are','was','were','have','has','had','not','but','you',
+    'can','could','would','should','will','all','when','what','where','which','who','whom','how','your',
+    'their','there','these','those','about','more','most','into','only','also','then','than','some','such'
+  ]);
+
+  function cleanFootnoteArtifacts(text) {
+    return String(text || '')
+      .replace(/([.!?…]["”’')\]]?)\d{1,3}(?=\s|$)/g, '$1')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function polishSummaryExcerpt(text) {
+    let s = cleanFootnoteArtifacts(text);
+    if (!s) return '';
+    // Trim dangling trailing connector word when cut mid-clause without terminal punctuation
+    if (!/[.!?…]["”’')\]]*$/.test(s)) {
+      s = s.replace(/[,;:\-—–]+$/, '').trim();
+      s = s.replace(/\s+\b(?:a|o|e|de|da|do|em|no|na|para|com|que|um|uma|uns|umas|por|como|se|é|ao|à)$/i, '').trim();
+      if (s && !/[.!?…]["”’')\]]*$/.test(s)) s += '…';
+    }
+    if (/^[a-záéíóúâêôãõç]/.test(s)) {
+      s = '…' + s;
+    }
+    return s;
+  }
+
+  function tokenizeContentWords(text) {
+    return String(text || '')
+      .toLowerCase()
+      .normalize('NFKD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .split(/[^\p{L}\p{N}]+/u)
+      .filter(w => w.length >= 4 && !STOPWORDS.has(w) && !/^\d+$/.test(w));
+  }
+
+  function buildTermFreq(items) {
+    const tf = new Map();
+    for (const it of items) {
+      const words = tokenizeContentWords(it.text + ' ' + (it.note || ''));
+      const unique = new Set(words);
+      for (const w of unique) tf.set(w, (tf.get(w) || 0) + 1);
+    }
+    return tf;
+  }
+
+  function extractTopKeywords(items, limit) {
+    const maxItems = limit || 7;
+    const unigramCount = new Map();
+    const bigramCount = new Map();
+    const bigramDisplay = new Map();
+    const unigramDisplay = new Map();
+
+    for (const it of items) {
+      const rawTokens = String(it.text || '')
+        .split(/[^\p{L}\p{N}]+/u)
+        .filter(Boolean);
+      const docSeenUni = new Set();
+      const docSeenBi = new Set();
+      let prevNorm = '';
+      let prevRaw = '';
+
+      for (const raw of rawTokens) {
+        const norm = raw.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '');
+        const valid = norm.length >= 4 && !STOPWORDS.has(norm) && !/^\d+$/.test(norm);
+        if (valid) {
+          if (!docSeenUni.has(norm)) {
+            unigramCount.set(norm, (unigramCount.get(norm) || 0) + 1);
+            if (!unigramDisplay.has(norm)) unigramDisplay.set(norm, raw.toLowerCase());
+            docSeenUni.add(norm);
+          }
+          if (prevNorm) {
+            const bi = prevNorm + ' ' + norm;
+            if (!docSeenBi.has(bi)) {
+              bigramCount.set(bi, (bigramCount.get(bi) || 0) + 1);
+              if (!bigramDisplay.has(bi)) bigramDisplay.set(bi, prevRaw.toLowerCase() + ' ' + raw.toLowerCase());
+              docSeenBi.add(bi);
+            }
+          }
+          prevNorm = norm;
+          prevRaw = raw;
+        } else {
+          prevNorm = '';
+          prevRaw = '';
+        }
+      }
+    }
+
+    const candidates = [];
+    for (const [bi, count] of bigramCount.entries()) {
+      if (count >= 2) {
+        candidates.push({ key: bi, label: bigramDisplay.get(bi) || bi, score: count * 2.4, words: bi.split(' ') });
+      }
+    }
+    for (const [uni, count] of unigramCount.entries()) {
+      if (count >= 2) {
+        candidates.push({ key: uni, label: unigramDisplay.get(uni) || uni, score: count, words: [uni] });
+      }
+    }
+    candidates.sort((a, b) => b.score - a.score);
+
+    const chosen = [];
+    const coveredWords = new Set();
+    for (const c of candidates) {
+      if (c.words.every(w => coveredWords.has(w))) continue;
+      const cap = c.label.charAt(0).toUpperCase() + c.label.slice(1);
+      chosen.push({ label: cap, count: Math.round(c.score / (c.words.length > 1 ? 2.4 : 1)) });
+      for (const w of c.words) coveredWords.add(w);
+      if (chosen.length >= maxItems) break;
+    }
+    return chosen;
+  }
+
+  function scoreItemSalience(item, tf) {
+    const clean = cleanFootnoteArtifacts(item.text);
+    let score = 0;
+
+    if (item.kind === 'note' || item.note) score += 45;
+    if (item.kind === 'highlight' && item.colorKey !== 'yellow') score += 16;
+
+    const startsComplete = /^[A-ZÁÉÍÓÚÂÊÔÃÕÇ"“‘(\d]/.test(clean);
+    const endsComplete = /[.!?…]["”’')\]]*$/.test(clean);
+    const danglingEnd = /(?:[,;:\-—–]|\b(?:a|o|e|de|da|do|em|no|na|para|com|que|um|uma|por|como|se|é))$/i.test(clean);
+
+    if (startsComplete && endsComplete) score += 26;
+    else if (startsComplete) score += 8;
+    else score -= 8;
+    if (endsComplete) score += 12;
+    else score -= 12;
+    if (danglingEnd) score -= 18;
+
+    const len = clean.length;
+    if (len < 26) score -= 18;
+    else if (len >= 55 && len <= 260) score += 14;
+    else if (len > 260 && len <= 450) score += 6;
+
+    if (/\b(?:segredo|significa|porque|portanto|descobri|teoria|conceito|princípio|chave|habilidade|permite|essencial|importante|efeito|lei|verdade|funciona|capacidade|conclusão|explica)\b/i.test(clean)) {
+      score += 12;
+    }
+
+    const words = tokenizeContentWords(clean);
+    let kwSum = 0;
+    for (const w of new Set(words)) kwSum += Math.min(8, tf.get(w) || 1);
+    score += kwSum / Math.sqrt(words.length + 2);
+
+    return score;
+  }
+
+  function wordOverlapRatio(aWords, bWords) {
+    if (!aWords.size || !bWords.size) return 0;
+    let common = 0;
+    for (const w of aWords) if (bWords.has(w)) common++;
+    return common / Math.min(aWords.size, bWords.size);
+  }
+
+  function selectEssentialIndices(list, tf, targetRatio) {
+    const n = list.length;
+    if (n <= 2) return new Set(list.map((_, i) => i));
+
+    const ratio = targetRatio || 0.4;
+    const maxPick = Math.max(2, Math.min(5, Math.ceil(n * ratio)));
+    const scored = list.map((item, idx) => ({
+      idx,
+      item,
+      score: scoreItemSalience(item, tf),
+      words: new Set(tokenizeContentWords(item.text))
+    })).sort((a, b) => b.score - a.score);
+
+    const chosen = new Set();
+    const chosenWordSets = [];
+
+    for (const cand of scored) {
+      if (cand.item.kind === 'note' || cand.item.note) {
+        chosen.add(cand.idx);
+        chosenWordSets.push(cand.words);
+      }
+    }
+
+    for (const cand of scored) {
+      if (chosen.size >= maxPick) break;
+      if (chosen.has(cand.idx)) continue;
+      if (cand.score < -5 && chosen.size >= 1) continue;
+      const redundant = chosenWordSets.some(ws => wordOverlapRatio(cand.words, ws) > 0.62);
+      if (redundant && chosen.size >= 2) continue;
+      chosen.add(cand.idx);
+      chosenWordSets.push(cand.words);
+    }
+
+    if (!chosen.size && scored.length) chosen.add(scored[0].idx);
+    return chosen;
+  }
+
+  function selectGlobalTakeaways(groups, tf, limit) {
+    const maxPick = limit || 5;
+    const pool = [];
+    for (const g of groups) {
+      let bestInGroup = null;
+      for (const it of g.items) {
+        if (it.kind === 'bookmark') continue;
+        const clean = cleanFootnoteArtifacts(it.text);
+        if (clean.length < 36 && !it.note) continue;
+        const s = scoreItemSalience(it, tf);
+        if (!bestInGroup || s > bestInGroup.score) {
+          bestInGroup = { item: it, groupTitle: g.title, score: s, words: new Set(tokenizeContentWords(clean)) };
+        }
+      }
+      if (bestInGroup) pool.push(bestInGroup);
+    }
+    pool.sort((a, b) => b.score - a.score);
+
+    const out = [];
+    for (const cand of pool) {
+      if (out.some(x => wordOverlapRatio(cand.words, x.words) > 0.55)) continue;
+      out.push(cand);
+      if (out.length >= maxPick) break;
+    }
+    out.sort((a, b) => (a.item.page - b.item.page) || (a.item._order - b.item._order));
+    return out;
+  }
+
+  function buildChapterSynthesis(list, tf, includePages, isEpub) {
+    const candidates = list
+      .filter(it => it.kind === 'highlight')
+      .map(it => ({
+        item: it,
+        clean: cleanFootnoteArtifacts(it.text),
+        score: scoreItemSalience(it, tf),
+        words: new Set(tokenizeContentWords(it.text))
+      }))
+      .filter(c => c.clean.length >= 28)
+      .sort((a, b) => b.score - a.score);
+
+    if (!candidates.length) return '';
+    const picked = [candidates[0]];
+    if (candidates.length > 1 && candidates[0].clean.length < 180) {
+      for (let i = 1; i < candidates.length; i++) {
+        if (wordOverlapRatio(candidates[0].words, candidates[i].words) < 0.45) {
+          picked.push(candidates[i]);
+          break;
+        }
+      }
+    }
+    picked.sort((a, b) => (a.item.page - b.item.page) || (a.item._order - b.item._order));
+
+    return picked.map(p => {
+      let s = polishSummaryExcerpt(p.clean);
+      if (!/[.!?…]["”’')\]]*$/.test(s)) s += '.';
+      const loc = formatLocationLabel(p.item, isEpub, includePages);
+      return loc ? `${s} (${loc})` : s;
+    }).join(' ');
+  }
+
   function buildLandingPageHtml(extracted, filtered, groups, stats, opts) {
     const book = extracted.book || {};
     const title = book.title || 'Livro';
     const author = book.author || '';
     const isEpub = book.format === 'epub';
     const unitLabel = isEpub ? 'Seções' : 'Páginas';
+    const isEssentialDefault = opts.level !== 'full';
+
     const colorDisplay = {
-      yellow: { label: 'Amarelo', stroke: '#eab308', bg: '#fefce8' },
-      green: { label: 'Verde', stroke: '#22c55e', bg: '#f0fdf4' },
-      blue: { label: 'Azul', stroke: '#3b82f6', bg: '#eff6ff' },
-      red: { label: 'Vermelho', stroke: '#ef4444', bg: '#fef2f2' },
-      other: { label: 'Outros', stroke: '#a16207', bg: '#fafaf9' },
-      note: { label: 'Notas', stroke: '#8b5cf6', bg: '#f5f3ff' }
+      yellow: { label: 'Amarelo', stroke: '#eab308', tint: '#fefce8' },
+      green: { label: 'Verde', stroke: '#16a34a', tint: '#f0fdf4' },
+      blue: { label: 'Azul', stroke: '#2563eb', tint: '#eff6ff' },
+      red: { label: 'Vermelho', stroke: '#dc2626', tint: '#fef2f2' },
+      other: { label: 'Outros', stroke: '#a16207', tint: '#fafaf9' },
+      note: { label: 'Notas', stroke: '#7c3aed', tint: '#f5f3ff' }
     };
+
+    const tf = buildTermFreq(filtered);
+    const keywords = extractTopKeywords(filtered, 7);
+    const takeaways = selectGlobalTakeaways(groups, tf, 5);
 
     const totalHighlights = Math.max(1, stats.highlightCount);
     const barSegments = ['yellow', 'green', 'blue', 'red', 'other']
@@ -746,54 +1020,117 @@
     const filterBtns = [
       { key: 'all', label: 'Todas', count: filtered.length, dot: '' },
       { key: 'yellow', label: 'Amarelo', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'yellow').length, dot: '#eab308' },
-      { key: 'green', label: 'Verde', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'green').length, dot: '#22c55e' },
-      { key: 'blue', label: 'Azul', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'blue').length, dot: '#3b82f6' },
-      { key: 'red', label: 'Vermelho', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'red').length, dot: '#ef4444' },
-      { key: 'note', label: 'Notas', count: filtered.filter(x => x.kind === 'note' || !!x.note).length, dot: '#8b5cf6' }
+      { key: 'green', label: 'Verde', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'green').length, dot: '#16a34a' },
+      { key: 'blue', label: 'Azul', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'blue').length, dot: '#2563eb' },
+      { key: 'red', label: 'Vermelho', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'red').length, dot: '#dc2626' },
+      { key: 'note', label: 'Notas', count: filtered.filter(x => x.kind === 'note' || !!x.note).length, dot: '#7c3aed' }
     ].filter(b => b.key === 'all' || b.count > 0)
       .map(b => `<button type="button" class="lp-chip${b.key === 'all' ? ' is-on' : ''}" data-filter="${escHtml(b.key)}">${b.dot ? `<i style="background:${b.dot}"></i>` : ''}${escHtml(b.label)} <span>${b.count}</span></button>`)
       .join('');
 
-    const tocHtml = groups.length > 1
-      ? `<nav class="lp-toc" aria-label="Índice do resumo"><div class="lp-toc-title">Índice (${groups.length} seções)</div><div class="lp-toc-list">${groups.map((g, idx) => `<a href="#sec-${idx}">${escHtml(g.title)} <span>${g.items.length}</span></a>`).join('')}</div></nav>`
+    let essentialTotalCount = 0;
+    const enrichedGroups = groups.map((g, idx) => {
+      const essentialSet = selectEssentialIndices(g.items, tf, 0.38);
+      essentialTotalCount += essentialSet.size;
+      const synthesis = opts.groupBy !== 'flow' ? buildChapterSynthesis(g.items, tf, opts.includePages, isEpub) : '';
+      return {
+        idx,
+        num: String(idx + 1).padStart(2, '0'),
+        title: g.title,
+        items: g.items,
+        essentialSet,
+        synthesis
+      };
+    });
+
+    const sidebarNavHtml = enrichedGroups.length > 1
+      ? `<div class="lp-nav-block">
+          <div class="lp-side-label">Capítulos & Seções</div>
+          <nav class="lp-toc-nav" aria-label="Sumário">
+            ${enrichedGroups.map(g => `<a href="#sec-${g.idx}" class="lp-toc-link"><span class="lp-num">${g.num}</span><span class="lp-toc-txt">${escHtml(g.title)}</span><span class="lp-toc-cnt">${g.essentialSet.size}/${g.items.length}</span></a>`).join('')}
+          </nav>
+        </div>`
+      : '';
+
+    const takeawaysHtml = takeaways.length > 1
+      ? `<section class="lp-executive" id="sec-exec">
+          <div class="lp-exec-head">
+            <span class="lp-exec-eyebrow">Síntese executiva</span>
+            <h2>Ideias centrais do livro</h2>
+          </div>
+          <ol class="lp-exec-list">
+            ${takeaways.map(tk => {
+              const loc = formatLocationLabel(tk.item, isEpub, opts.includePages);
+              return `<li>
+                <div class="lp-exec-text">${escHtml(polishSummaryExcerpt(tk.item.text))}</div>
+                <div class="lp-exec-meta">${escHtml(tk.groupTitle)}${loc ? ' · ' + escHtml(loc) : ''}</div>
+              </li>`;
+            }).join('')}
+          </ol>
+        </section>`
       : '';
 
     const sectionsHtml = !filtered.length
       ? '<div class="lp-empty">Nenhuma marcação corresponde aos filtros selecionados.</div>'
-      : groups.map((g, idx) => {
+      : enrichedGroups.map(g => {
           let bodyHtml = '';
           if (opts.groupBy === 'flow') {
             const blocks = buildFlowBlocks(g.items, isEpub, opts.includePages, opts.includeNotes);
             bodyHtml = '<div class="lp-flow-card">' + blocks.map(blk => {
               if (blk.kind === 'note') {
                 const cKey = blk.item.kind === 'note' ? 'note' : blk.item.colorKey;
-                return `<div class="lp-note lp-item" data-color="${escHtml(cKey)}" data-note="1"><strong>Nota${blk.loc ? ' · ' + escHtml(blk.loc) : ''}:</strong> ${escHtml(blk.text)}</div>`;
+                return `<div class="lp-note lp-item" data-color="${escHtml(cKey)}" data-note="1" data-ess="1"><strong>Nota${blk.loc ? ' · ' + escHtml(blk.loc) : ''}:</strong> ${escHtml(blk.text)}</div>`;
               }
-              return `<p class="lp-flow-p lp-item" data-color="all">${blk.parts.map(pt => `<span class="lp-inline" data-color="${escHtml(pt.item.colorKey)}">${escHtml(pt.sentence)}</span>`).join(' ')}</p>`;
+              return `<p class="lp-flow-p lp-item" data-color="all" data-ess="1">${blk.parts.map(pt => `<span class="lp-inline" data-color="${escHtml(pt.item.colorKey)}">${escHtml(cleanFootnoteArtifacts(pt.sentence))}</span>`).join(' ')}</p>`;
             }).join('') + '</div>';
           } else {
-            bodyHtml = '<div class="lp-cards">' + g.items.map(it => {
+            const essentialItems = [];
+            const extraItems = [];
+            g.items.forEach((it, idx) => {
               const loc = formatLocationLabel(it, isEpub, opts.includePages);
               const cKey = it.kind === 'note' ? 'note' : (colorDisplay[it.colorKey] ? it.colorKey : 'other');
               const pal = colorDisplay[cKey] || colorDisplay.other;
-              const badge = it.kind === 'note' ? 'Nota' : (it.kind === 'bookmark' ? 'Marcador' : pal.label);
+              const isEss = g.essentialSet.has(idx);
               const noteHtml = opts.includeNotes && it.note
                 ? `<div class="lp-note"><strong>Nota:</strong> ${escHtml(it.note)}</div>`
                 : '';
-              return `<article class="lp-card lp-item" data-color="${escHtml(cKey)}" data-note="${it.kind === 'note' || it.note ? '1' : '0'}" style="--accent:${pal.stroke};--tint:${pal.bg}">
-                <div class="lp-card-top">
-                  <span class="lp-badge"><i style="background:${pal.stroke}"></i>${escHtml(badge)}</span>
-                  ${loc ? `<span class="lp-loc">${escHtml(loc)}</span>` : ''}
+              const displayTxt = isEss ? polishSummaryExcerpt(it.text) : cleanFootnoteArtifacts(it.text);
+              const cardHtml = `<div class="lp-quote lp-item${isEss ? '' : ' is-extra'}" data-color="${escHtml(cKey)}" data-note="${it.kind === 'note' || it.note ? '1' : '0'}" data-ess="${isEss ? '1' : '0'}" style="--accent:${pal.stroke}">
+                <div class="lp-quote-body">
+                  <p>${escHtml(displayTxt)}</p>
+                  ${noteHtml}
                 </div>
-                <blockquote>${escHtml(it.text)}</blockquote>
-                ${noteHtml}
-              </article>`;
-            }).join('') + '</div>';
+                ${loc ? `<span class="lp-loc">${escHtml(loc)}</span>` : ''}
+              </div>`;
+              if (isEss) essentialItems.push(cardHtml);
+              else extraItems.push(cardHtml);
+            });
+
+            const synthHtml = g.synthesis && g.items.length > 2
+              ? `<div class="lp-ch-synth"><span>Em resumo</span><p>${escHtml(g.synthesis)}</p></div>`
+              : '';
+
+            const moreToggleHtml = extraItems.length
+              ? `<div class="lp-more-wrap">
+                  <button type="button" class="lp-more-btn" data-count="${extraItems.length}">+ Ver mais ${extraItems.length} ${extraItems.length === 1 ? 'trecho' : 'trechos'} deste capítulo</button>
+                  <div class="lp-more-list is-collapsed">${extraItems.join('')}</div>
+                </div>`
+              : '';
+
+            bodyHtml = `${synthHtml}<div class="lp-quote-sheet">${essentialItems.join('')}${moreToggleHtml}</div>`;
           }
-          return `<section class="lp-section" id="sec-${idx}">
+
+          const countBadge = g.essentialSet.size < g.items.length
+            ? `${g.essentialSet.size} essenciais · ${g.items.length} total`
+            : `${g.items.length} ${g.items.length === 1 ? 'destaque' : 'destaques'}`;
+
+          return `<section class="lp-section" id="sec-${g.idx}">
             <header class="lp-sec-head">
-              <h2>${escHtml(g.title)}</h2>
-              <span>${g.items.length} ${g.items.length === 1 ? 'item' : 'itens'}</span>
+              <div class="lp-sec-title-row">
+                <span class="lp-sec-num">${g.num}</span>
+                <h2>${escHtml(g.title)}</h2>
+              </div>
+              <span class="lp-sec-count">${escHtml(countBadge)}</span>
             </header>
             ${bodyHtml}
           </section>`;
@@ -802,6 +1139,10 @@
     const safeCover = isSafeImageDataUrl(book.cover) ? book.cover.trim() : '';
     const coverHtml = safeCover
       ? `<div class="lp-cover"><img src="${escHtml(safeCover)}" alt="Capa de ${escHtml(title)}"></div>`
+      : '';
+
+    const keywordsHtml = keywords.length
+      ? `<div class="lp-themes"><span>Temas-chave:</span>${keywords.map(k => `<button type="button" class="lp-theme-tag" data-kw="${escHtml(k.label)}">${escHtml(k.label)}</button>`).join('')}</div>`
       : '';
 
     return `<!doctype html>
@@ -814,100 +1155,163 @@
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
-.lp-wrap{max-width:920px;margin:0 auto;padding:28px 20px 56px}
-.lp-hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:26px;display:flex;gap:24px;align-items:center}
-.lp-cover{flex:0 0 116px;width:116px;aspect-ratio:2/3;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;background:#f1f5f9}
+.lp-shell{max-width:1140px;margin:0 auto;padding:24px 20px 56px;display:grid;grid-template-columns:265px minmax(0,1fr);gap:24px;align-items:start}
+.lp-shell.no-side{grid-template-columns:minmax(0,1fr);max-width:860px}
+.lp-side{position:sticky;top:16px;display:flex;flex-direction:column;gap:14px;max-height:calc(100vh - 32px)}
+.lp-side-card{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:14px}
+.lp-side-label{font:700 11px/1.2 system-ui;text-transform:uppercase;letter-spacing:.06em;color:#64748b;margin-bottom:8px}
+.lp-density{display:grid;grid-template-columns:1fr 1fr;gap:4px;background:#f1f5f9;padding:3px;border-radius:9px}
+.lp-density button{border:0;background:transparent;color:#475569;font:600 12px/1.2 system-ui;padding:7px 8px;border-radius:7px;cursor:pointer}
+.lp-density button.is-on{background:#ffffff;color:#0f172a;box-shadow:0 1px 3px rgba(15,23,42,.1)}
+.lp-search{width:100%;height:34px;border:1px solid #cbd5e1;border-radius:8px;padding:0 10px;font:400 13px/1.2 system-ui;color:#0f172a;background:#fff;outline:none}
+.lp-search:focus{border-color:#2563eb}
+.lp-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:9px}
+.lp-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #e2e8f0;background:#f8fafc;color:#334155;border-radius:999px;padding:4px 9px;font:600 11.5px/1.1 system-ui;cursor:pointer}
+.lp-chip:hover{border-color:#94a3b8;color:#0f172a}
+.lp-chip.is-on{background:#0f172a;border-color:#0f172a;color:#fff}
+.lp-chip i{width:7px;height:7px;border-radius:50%;display:inline-block}
+.lp-chip span{opacity:.75;font-weight:500}
+.lp-nav-block{background:#ffffff;border:1px solid #e2e8f0;border-radius:14px;padding:14px;overflow:hidden;display:flex;flex-direction:column;min-height:0}
+.lp-toc-nav{display:flex;flex-direction:column;gap:3px;overflow-y:auto;max-height:46vh;padding-right:2px}
+.lp-toc-link{display:flex;align-items:center;gap:8px;text-decoration:none;color:#334155;padding:6px 7px;border-radius:8px;font-size:12.5px;line-height:1.3}
+.lp-toc-link:hover{background:#f1f5f9;color:#0f172a}
+.lp-num{flex:none;font:700 10.5px/1 system-ui;color:#64748b;background:#f1f5f9;padding:3px 6px;border-radius:6px}
+.lp-toc-txt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.lp-toc-cnt{flex:none;font-size:11px;color:#94a3b8}
+.lp-print{width:100%;border:1px solid #cbd5e1;background:#ffffff;color:#0f172a;border-radius:10px;padding:9px 12px;font:600 12.5px/1.2 system-ui;cursor:pointer}
+.lp-print:hover{border-color:#2563eb;background:#eff6ff;color:#1d4ed8}
+.lp-main{min-width:0;display:flex;flex-direction:column;gap:20px}
+.lp-hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:24px 26px;display:flex;gap:22px;align-items:center}
+.lp-cover{flex:0 0 108px;width:108px;aspect-ratio:2/3;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;background:#f1f5f9;box-shadow:0 10px 24px rgba(15,23,42,.10)}
 .lp-cover img{width:100%;height:100%;object-fit:cover;display:block}
 .lp-hero-body{flex:1;min-width:0}
-.lp-tags{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
-.lp-tag{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font:600 11px/1.3 system-ui;letter-spacing:.3px;background:#f1f5f9;color:#334155;border:1px solid #e2e8f0}
+.lp-tags{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:9px}
+.lp-tag{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font:600 11px/1.3 system-ui;background:#f1f5f9;color:#334155;border:1px solid #e2e8f0}
 .lp-tag.is-done{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
-.lp-hero h1{margin:0;font:700 clamp(21px,3vw,29px)/1.2 Georgia,'Times New Roman',serif;color:#0f172a}
-.lp-author{margin:6px 0 0;color:#475569;font-size:14.5px}
-.lp-stats{display:flex;flex-wrap:wrap;gap:12px;margin-top:18px}
-.lp-stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:8px 14px;min-width:100px}
-.lp-stat strong{display:block;font-size:19px;font-weight:700;color:#0f172a;line-height:1.15}
-.lp-stat span{font-size:11.5px;color:#64748b}
-.lp-bar{display:flex;height:6px;border-radius:999px;overflow:hidden;background:#e2e8f0;margin-top:14px;gap:1px}
+.lp-hero h1{margin:0;font:700 clamp(21px,2.8vw,28px)/1.2 Georgia,'Times New Roman',serif;color:#0f172a;letter-spacing:-.01em}
+.lp-author{margin:4px 0 0;color:#475569;font-size:14.5px}
+.lp-kpi-row{display:flex;flex-wrap:wrap;gap:18px;margin-top:14px;font-size:13px;color:#475569}
+.lp-kpi-row strong{color:#0f172a;font-size:15px}
+.lp-bar{display:flex;height:5px;border-radius:999px;overflow:hidden;background:#e2e8f0;margin-top:12px;gap:1px}
 .lp-bar span{display:block;height:100%}
-.lp-toolbar{position:sticky;top:10px;z-index:20;margin-top:18px;background:rgba(255,255,255,.96);border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
-.lp-search{flex:1 1 200px;min-width:160px;height:34px;border:1px solid #cbd5e1;border-radius:8px;padding:0 11px;font:400 13px/1.2 system-ui;color:#0f172a;background:#fff;outline:none}
-.lp-search:focus{border-color:#3b82f6}
-.lp-chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
-.lp-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:999px;padding:5px 10px;font:600 12px/1.1 system-ui;cursor:pointer}
-.lp-chip:hover{border-color:#64748b;color:#0f172a}
-.lp-chip.is-on{background:#0f172a;border-color:#0f172a;color:#fff}
-.lp-chip i{width:8px;height:8px;border-radius:50%;display:inline-block}
-.lp-chip span{opacity:.75;font-weight:500}
-.lp-print{border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;border-radius:8px;padding:6px 12px;font:600 12px/1.2 system-ui;cursor:pointer}
-.lp-print:hover{border-color:#3b82f6;background:#eff6ff}
-.lp-toc{margin-top:18px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px}
-.lp-toc-title{font:700 12px/1.2 system-ui;text-transform:uppercase;letter-spacing:.5px;color:#64748b;margin-bottom:10px}
-.lp-toc-list{display:flex;flex-wrap:wrap;gap:6px}
-.lp-toc-list a{display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:#1e293b;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:4px 10px;font-size:12.5px}
-.lp-toc-list a:hover{border-color:#3b82f6;color:#1d4ed8}
-.lp-toc-list a span{font-size:11px;color:#64748b}
-.lp-section{margin-top:26px}
-.lp-sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;margin-bottom:12px;border-bottom:2px solid #e2e8f0}
-.lp-sec-head h2{margin:0;font:700 18px/1.3 Georgia,'Times New Roman',serif;color:#0f172a}
-.lp-sec-head span{font-size:12px;color:#64748b;white-space:nowrap}
-.lp-cards{display:flex;flex-direction:column;gap:10px}
-.lp-card{background:#fff;border:1px solid #e2e8f0;border-left:4px solid var(--accent,#eab308);border-radius:10px;padding:14px 16px}
-.lp-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
-.lp-badge{display:inline-flex;align-items:center;gap:5px;font:600 11px/1.2 system-ui;color:#475569}
-.lp-badge i{width:8px;height:8px;border-radius:50%;display:inline-block}
-.lp-loc{font:600 11.5px/1.2 system-ui;color:#475569;background:#f1f5f9;padding:2px 8px;border-radius:999px}
-.lp-card blockquote{margin:0;font:400 15.5px/1.62 Georgia,'Times New Roman',serif;color:#111827}
-.lp-note{margin-top:10px;padding:8px 11px;border-radius:8px;background:#f5f3ff;border:1px solid #ddd6fe;color:#4c1d95;font-size:13.5px}
+.lp-themes{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin-top:13px}
+.lp-themes>span{font:600 11.5px/1.2 system-ui;color:#64748b;margin-right:2px}
+.lp-theme-tag{border:1px solid #dbeafe;background:#eff6ff;color:#1e40af;border-radius:999px;padding:3px 10px;font:600 11.5px/1.2 system-ui;cursor:pointer}
+.lp-theme-tag:hover{background:#dbeafe}
+.lp-executive{background:#ffffff;border:1px solid #cbd5e1;border-top:3px solid #0f172a;border-radius:14px;padding:20px 22px}
+.lp-exec-eyebrow{display:inline-block;font:700 10.5px/1.2 system-ui;text-transform:uppercase;letter-spacing:.08em;color:#2563eb}
+.lp-exec-head h2{margin:3px 0 14px;font:700 19px/1.25 Georgia,'Times New Roman',serif;color:#0f172a}
+.lp-exec-list{margin:0;padding:0;list-style:none;display:flex;flex-direction:column;gap:12px;counter-reset:exec}
+.lp-exec-list li{position:relative;padding-left:34px;counter-increment:exec}
+.lp-exec-list li::before{content:counter(exec,decimal-leading-zero);position:absolute;left:0;top:2px;font:700 11px/1 system-ui;color:#1d4ed8;background:#eff6ff;border:1px solid #bfdbfe;border-radius:6px;padding:4px 5px}
+.lp-exec-text{font:400 15px/1.55 Georgia,'Times New Roman',serif;color:#0f172a}
+.lp-exec-meta{margin-top:3px;font:500 11.5px/1.2 system-ui;color:#64748b}
+.lp-section{display:flex;flex-direction:column;gap:10px}
+.lp-sec-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:2px 2px 6px;border-bottom:1px solid #cbd5e1}
+.lp-sec-title-row{display:flex;align-items:center;gap:10px;min-width:0}
+.lp-sec-num{flex:none;font:700 11.5px/1 system-ui;color:#0f172a;background:#e2e8f0;padding:5px 8px;border-radius:7px}
+.lp-sec-head h2{margin:0;font:700 17.5px/1.3 Georgia,'Times New Roman',serif;color:#0f172a}
+.lp-sec-count{flex:none;font:600 11.5px/1.2 system-ui;color:#64748b;white-space:nowrap}
+.lp-ch-synth{background:#f8fafc;border:1px solid #e2e8f0;border-left:3px solid #2563eb;border-radius:10px;padding:11px 14px}
+.lp-ch-synth span{display:inline-block;font:700 10.5px/1.2 system-ui;text-transform:uppercase;letter-spacing:.06em;color:#2563eb;margin-bottom:3px}
+.lp-ch-synth p{margin:0;font:400 14px/1.55 system-ui;color:#1e293b}
+.lp-quote-sheet{background:#ffffff;border:1px solid #e2e8f0;border-radius:12px;overflow:hidden}
+.lp-quote{display:flex;align-items:flex-start;justify-content:space-between;gap:14px;padding:13px 16px;border-left:4px solid var(--accent,#eab308);border-bottom:1px solid #f1f5f9}
+.lp-quote:last-child{border-bottom:0}
+.lp-quote-body{flex:1;min-width:0}
+.lp-quote-body p{margin:0;font:400 15px/1.6 Georgia,'Times New Roman',serif;color:#111827}
+.lp-loc{flex:none;margin-top:2px;font:600 11px/1.2 system-ui;color:#64748b;background:#f1f5f9;padding:3px 8px;border-radius:999px;white-space:nowrap}
+.lp-note{margin-top:8px;padding:7px 10px;border-radius:8px;background:#f5f3ff;border:1px solid #ddd6fe;color:#4c1d95;font-size:13px}
+.lp-more-wrap{border-top:1px solid #e2e8f0;background:#f8fafc}
+.lp-more-btn{width:100%;border:0;background:transparent;color:#475569;padding:9px 14px;font:600 12px/1.2 system-ui;cursor:pointer;text-align:left}
+.lp-more-btn:hover{color:#1d4ed8;background:#f1f5f9}
+.lp-more-list.is-collapsed{display:none}
+.lp-more-list .lp-quote{background:#ffffff}
 .lp-flow-card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px 24px}
-.lp-flow-p{margin:0 0 14px;font:400 16px/1.75 Georgia,'Times New Roman',serif;color:#111827;text-align:justify}
+.lp-flow-p{margin:0 0 14px;font:400 15.5px/1.75 Georgia,'Times New Roman',serif;color:#111827;text-align:justify}
 .lp-flow-p:last-child{margin-bottom:0}
-.lp-empty{margin-top:24px;background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:28px;text-align:center;color:#64748b}
-.lp-footer{margin-top:36px;text-align:center;font-size:12px;color:#64748b}
+.lp-empty{background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:28px;text-align:center;color:#64748b}
+.lp-footer{margin-top:8px;text-align:center;font-size:12px;color:#94a3b8}
 .is-hidden{display:none!important}
-@media(max-width:640px){.lp-hero{flex-direction:column;align-items:flex-start;padding:18px}.lp-cover{width:96px;flex-basis:auto}}
-@media print{body{background:#fff}.lp-toolbar,.lp-print{display:none!important}.lp-wrap{max-width:none;padding:0}.lp-card,.lp-flow-card,.lp-hero{break-inside:avoid}}
+@media(max-width:820px){.lp-shell{grid-template-columns:minmax(0,1fr);padding:16px 14px 40px}.lp-side{position:static;max-height:none}.lp-toc-nav{max-height:200px}.lp-hero{flex-direction:column;align-items:flex-start;padding:18px}.lp-cover{width:92px}}
+@media print{body{background:#fff}.lp-side,.lp-more-btn,.lp-themes{display:none!important}.lp-more-list{display:block!important}.lp-shell{grid-template-columns:minmax(0,1fr);max-width:none;padding:0}.lp-hero,.lp-executive,.lp-quote{break-inside:avoid}}
 </style>
 </head>
 <body>
-<main class="lp-wrap">
-  <header class="lp-hero">
-    ${coverHtml}
-    <div class="lp-hero-body">
-      <div class="lp-tags">
-        <span class="lp-tag">${escHtml((book.format || 'pdf').toUpperCase())}</span>
-        ${book.completed ? '<span class="lp-tag is-done">✓ Concluído</span>' : ''}
-        <span class="lp-tag">Resumo local sem IA</span>
+<div class="lp-shell${enrichedGroups.length <= 1 ? ' no-side' : ''}">
+  <aside class="lp-side">
+    <div class="lp-side-card">
+      <div class="lp-side-label">Modo de leitura</div>
+      <div class="lp-density" id="lpDensity">
+        <button type="button" data-mode="essential" class="${isEssentialDefault ? 'is-on' : ''}">Essencial (${essentialTotalCount})</button>
+        <button type="button" data-mode="full" class="${!isEssentialDefault ? 'is-on' : ''}">Todas (${filtered.length})</button>
       </div>
-      <h1>${escHtml(title)}</h1>
-      ${author ? `<p class="lp-author">${escHtml(author)}</p>` : ''}
-      <div class="lp-stats">
-        <div class="lp-stat"><strong>${stats.highlightCount}</strong><span>Destaques</span></div>
-        <div class="lp-stat"><strong>${stats.noteCount}</strong><span>Notas</span></div>
-        <div class="lp-stat"><strong>${stats.pagesCovered}</strong><span>${escHtml(unitLabel)}</span></div>
+      <div style="margin-top:10px">
+        <input class="lp-search" id="lpSearch" type="search" placeholder="Buscar no resumo...">
       </div>
-      ${barSegments ? `<div class="lp-bar" aria-label="Distribuição por cor">${barSegments}</div>` : ''}
+      <div class="lp-chips" id="lpChips">${filterBtns}</div>
     </div>
-  </header>
-  <div class="lp-toolbar">
-    <input class="lp-search" id="lpSearch" type="search" placeholder="Filtrar palavras no resumo...">
-    <div class="lp-chips" id="lpChips">${filterBtns}</div>
-    <button type="button" class="lp-print" id="lpPrintBtn">Imprimir / PDF</button>
-  </div>
-  ${tocHtml}
-  <div id="lpContent">${sectionsHtml}</div>
-  <div class="lp-empty is-hidden" id="lpNoMatch">Nenhum trecho encontrado para este filtro.</div>
-  <footer class="lp-footer">BookOS · Resumo gerado localmente sem uso de IA</footer>
-</main>
+    ${sidebarNavHtml}
+    <button type="button" class="lp-print" id="lpPrintBtn">Imprimir / Salvar PDF</button>
+  </aside>
+  <main class="lp-main">
+    <header class="lp-hero">
+      ${coverHtml}
+      <div class="lp-hero-body">
+        <div class="lp-tags">
+          <span class="lp-tag">${escHtml((book.format || 'pdf').toUpperCase())}</span>
+          ${book.completed ? '<span class="lp-tag is-done">✓ Concluído</span>' : ''}
+          <span class="lp-tag">Resumo local sem IA</span>
+        </div>
+        <h1>${escHtml(title)}</h1>
+        ${author ? `<p class="lp-author">${escHtml(author)}</p>` : ''}
+        <div class="lp-kpi-row">
+          <span><strong>${essentialTotalCount}</strong> pontos-chave (de ${stats.highlightCount})</span>
+          ${stats.noteCount ? `<span><strong>${stats.noteCount}</strong> notas</span>` : ''}
+          <span><strong>${stats.pagesCovered}</strong> ${escHtml(unitLabel.toLowerCase())}</span>
+          ${enrichedGroups.length > 1 ? `<span><strong>${enrichedGroups.length}</strong> seções</span>` : ''}
+        </div>
+        ${barSegments ? `<div class="lp-bar" aria-label="Distribuição por cor">${barSegments}</div>` : ''}
+        ${keywordsHtml}
+      </div>
+    </header>
+    ${takeawaysHtml}
+    <div id="lpContent" style="display:flex;flex-direction:column;gap:22px">${sectionsHtml}</div>
+    <div class="lp-empty is-hidden" id="lpNoMatch">Nenhum trecho encontrado para este filtro.</div>
+    <footer class="lp-footer">BookOS · Resumo estruturado localmente sem uso de IA</footer>
+  </main>
+</div>
 <script>
 (function(){
   var qEl = document.getElementById('lpSearch');
   var chips = Array.prototype.slice.call(document.querySelectorAll('#lpChips .lp-chip'));
+  var densityBtns = Array.prototype.slice.call(document.querySelectorAll('#lpDensity button'));
+  var moreBtns = Array.prototype.slice.call(document.querySelectorAll('.lp-more-btn'));
+  var themeBtns = Array.prototype.slice.call(document.querySelectorAll('.lp-theme-tag'));
   var printBtn = document.getElementById('lpPrintBtn');
   var noMatch = document.getElementById('lpNoMatch');
+  var execSec = document.getElementById('sec-exec');
   var activeColor = 'all';
+  var density = '${isEssentialDefault ? 'essential' : 'full'}';
+
   function applyFilters(){
     var q = (qEl && qEl.value || '').trim().toLowerCase();
+    var showAllMode = density === 'full' || q !== '' || activeColor !== 'all';
+    if (execSec) execSec.classList.toggle('is-hidden', q !== '' || activeColor !== 'all');
+
+    moreBtns.forEach(function(btn){
+      var list = btn.nextElementSibling;
+      if (!list) return;
+      if (showAllMode) {
+        btn.classList.add('is-hidden');
+        list.classList.remove('is-collapsed');
+      } else {
+        btn.classList.remove('is-hidden');
+        var expanded = btn.getAttribute('data-open') === '1';
+        list.classList.toggle('is-collapsed', !expanded);
+      }
+    });
+
     var sections = Array.prototype.slice.call(document.querySelectorAll('.lp-section'));
     var visibleTotal = 0;
     sections.forEach(function(sec){
@@ -926,6 +1330,36 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     });
     if (noMatch) noMatch.classList.toggle('is-hidden', visibleTotal > 0 || !sections.length);
   }
+
+  densityBtns.forEach(function(btn){
+    btn.addEventListener('click', function(){
+      density = btn.getAttribute('data-mode') || 'essential';
+      densityBtns.forEach(function(b){ b.classList.toggle('is-on', b === btn); });
+      applyFilters();
+    });
+  });
+
+  moreBtns.forEach(function(btn){
+    btn.addEventListener('click', function(){
+      var open = btn.getAttribute('data-open') === '1';
+      var count = btn.getAttribute('data-count') || '';
+      btn.setAttribute('data-open', open ? '0' : '1');
+      btn.textContent = open
+        ? '+ Ver mais ' + count + ' trecho(s) deste capítulo'
+        : '− Recolher trechos extras';
+      applyFilters();
+    });
+  });
+
+  themeBtns.forEach(function(btn){
+    btn.addEventListener('click', function(){
+      if (!qEl) return;
+      var kw = btn.getAttribute('data-kw') || '';
+      qEl.value = (qEl.value.trim().toLowerCase() === kw.toLowerCase()) ? '' : kw;
+      applyFilters();
+    });
+  });
+
   if (qEl) qEl.addEventListener('input', applyFilters);
   chips.forEach(function(btn){
     btn.addEventListener('click', function(){
@@ -935,6 +1369,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     });
   });
   if (printBtn) printBtn.addEventListener('click', function(){ window.print(); });
+  applyFilters();
 })();
 </script>
 </body>
@@ -946,6 +1381,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
       colorFilter: 'all',
       groupBy: 'chapter',
       format: 'markdown',
+      level: 'full',
       includePages: true,
       includeNotes: true,
       includeBookmarks: false,
@@ -969,6 +1405,13 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const pagesSet = new Set(filtered.map(x => x.page).filter(Boolean));
     const colorCounts = computeColorCounts(baseItems, opts.includeBookmarks);
     const groups = groupFilteredItems(extracted, filtered, opts);
+    const tf = buildTermFreq(filtered);
+    const textGroups = (opts.level === 'essential' && opts.groupBy !== 'flow')
+      ? groups.map(g => {
+          const ess = selectEssentialIndices(g.items, tf, 0.38);
+          return { ...g, items: g.items.filter((_, idx) => ess.has(idx)) };
+        })
+      : groups;
 
     const lines = [];
     const title = extracted.book?.title || 'Livro';
@@ -994,22 +1437,23 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     }
 
     function pushItemBullet(it) {
+      const cleanTxt = opts.level === 'essential' ? polishSummaryExcerpt(it.text) : cleanFootnoteArtifacts(it.text);
       const loc = formatLocationLabel(it, isEpub, opts.includePages);
       const locSuffix = loc ? ' (' + loc + ')' : '';
       if (it.kind === 'note') {
-        if (isMd) lines.push('- **[Nota' + (loc ? ' · ' + loc : '') + ']** ' + it.text);
-        else lines.push('* [Nota' + (loc ? ' - ' + loc : '') + '] ' + it.text);
+        if (isMd) lines.push('- **[Nota' + (loc ? ' · ' + loc : '') + ']** ' + cleanTxt);
+        else lines.push('* [Nota' + (loc ? ' - ' + loc : '') + '] ' + cleanTxt);
         return;
       }
       if (it.kind === 'bookmark') {
-        lines.push((isMd ? '- ' : '* ') + '[Marcador] ' + it.text);
+        lines.push((isMd ? '- ' : '* ') + '[Marcador] ' + cleanTxt);
         return;
       }
       if (isMd) {
-        lines.push('- ' + it.text + (locSuffix ? ' *' + locSuffix.trim() + '*' : ''));
+        lines.push('- ' + cleanTxt + (locSuffix ? ' *' + locSuffix.trim() + '*' : ''));
         if (opts.includeNotes && it.note) lines.push('  > **Nota:** ' + it.note);
       } else {
-        lines.push('* ' + it.text + locSuffix);
+        lines.push('* ' + cleanTxt + locSuffix);
         if (opts.includeNotes && it.note) lines.push('  Nota: ' + it.note);
       }
     }
@@ -1029,13 +1473,24 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
             lines.push((isMd ? '> **Nota' : '[Nota') + (blk.loc ? ' (' + blk.loc + ')' : '') + (isMd ? ':** ' : ']: ') + blk.text);
             lines.push('');
           } else {
-            lines.push(blk.parts.map(pt => pt.sentence).join(' '));
+            lines.push(blk.parts.map(pt => cleanFootnoteArtifacts(pt.sentence)).join(' '));
             lines.push('');
           }
         }
       }
     } else {
-      for (const g of groups) {
+      if (opts.level === 'essential') {
+        const exec = selectGlobalTakeaways(groups, tf, 5);
+        if (exec.length > 1) {
+          lines.push(isMd ? '## Ideias centrais do livro' : '[IDEIAS CENTRAIS DO LIVRO]');
+          exec.forEach((tk, i) => {
+            const loc = formatLocationLabel(tk.item, isEpub, opts.includePages);
+            lines.push((isMd ? `${i + 1}. ` : `${i + 1}) `) + polishSummaryExcerpt(tk.item.text) + (loc ? ` (${loc})` : ''));
+          });
+          lines.push('');
+        }
+      }
+      for (const g of textGroups) {
         if (isMd) lines.push('## ' + g.title);
         else lines.push('[' + g.title + ']');
         for (const it of g.items) pushItemBullet(it);
@@ -1184,6 +1639,12 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
               <option value="html">Landing Page (.html)</option>
             </select>
           </label>
+          <label>Nível
+            <select id="sumLevel">
+              <option value="essential">Essencial (Resumido)</option>
+              <option value="full">Completo (Tudo)</option>
+            </select>
+          </label>
           <label class="sum-check"><input id="sumPages" type="checkbox" checked> Páginas</label>
           <label class="sum-check"><input id="sumNotes" type="checkbox" checked> Notas</label>
           <label class="sum-check"><input id="sumDedupe" type="checkbox" checked> Sem duplicadas</label>
@@ -1228,6 +1689,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
     const exportBtn = modalEl.querySelector('#sumExportBtn');
     const groupSel = modalEl.querySelector('#sumGroup');
     const formatSel = modalEl.querySelector('#sumFormat');
+    const levelSel = modalEl.querySelector('#sumLevel');
     const pagesChk = modalEl.querySelector('#sumPages');
     const notesChk = modalEl.querySelector('#sumNotes');
     const dedupeChk = modalEl.querySelector('#sumDedupe');
@@ -1269,6 +1731,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
         colorFilter,
         groupBy: groupSel.value,
         format: fmt,
+        level: levelSel.value,
         includePages: pagesChk.checked,
         includeNotes: notesChk.checked,
         dedupe: dedupeChk.checked
@@ -1298,6 +1761,7 @@ body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',syst
 
     groupSel.onchange = refreshSummary;
     formatSel.onchange = refreshSummary;
+    levelSel.onchange = refreshSummary;
     pagesChk.onchange = refreshSummary;
     notesChk.onchange = refreshSummary;
     dedupeChk.onchange = refreshSummary;
