@@ -258,6 +258,15 @@
     return embedded;
   }
 
+  function getAppState() {
+    if (typeof root.getBookOSState === 'function') {
+      try {
+        return root.getBookOSState() || {};
+      } catch {}
+    }
+    return { books: root.books, active: root.active, pdfDoc: root.pdfDoc };
+  }
+
   async function extractBookAnnotations(b, options) {
     const opts = options || {};
     if (!b) throw new Error('Livro não encontrado.');
@@ -318,11 +327,12 @@
     }
 
     // PDF book
+    const state = getAppState();
     let docToUse = null;
     let tempDoc = null;
     try {
-      if (root.active === b && root.pdfDoc) {
-        docToUse = root.pdfDoc;
+      if (state.active === b && state.pdfDoc) {
+        docToUse = state.pdfDoc;
       } else if (b.pdf && typeof b.pdf.arrayBuffer === 'function' && root.pdfjsLib) {
         root.pdfjsLib.GlobalWorkerOptions.workerSrc = 'vendor/pdf.worker.min.js';
         const data = new Uint8Array(await b.pdf.arrayBuffer());
@@ -732,10 +742,12 @@
     if (typeof root.showToast === 'function') root.showToast('Download do resumo iniciado.', 'success', 2600);
   }
 
-  async function openBookSummary(bookId) {
-    const b = (bookId && Array.isArray(root.books))
-      ? root.books.find(x => x.id === bookId)
-      : root.active;
+  async function openBookSummary(bookOrId) {
+    const state = getAppState();
+    const list = Array.isArray(state.books) ? state.books : [];
+    const b = (bookOrId && typeof bookOrId === 'object')
+      ? bookOrId
+      : (bookOrId ? list.find(x => x.id === bookOrId) : state.active);
     if (!b) {
       if (typeof root.showToast === 'function') root.showToast('Selecione um livro primeiro.', 'info', 2500);
       return;
