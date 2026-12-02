@@ -205,7 +205,78 @@
     return flat;
   }
 
-  async function scanPdfDocument(doc, onProgress) {
+  function joinPdfTextItems(items) {
+    let out = '';
+    let prev = null;
+    for (const it of items || []) {
+      const str = String(it.str || '');
+      if (!str) {
+        if (it.hasEOL && out && !out.endsWith('\n')) out += '\n';
+        continue;
+      }
+      const x = it.transform?.[4] ?? 0;
+      const y = it.transform?.[5] ?? 0;
+      const w = it.width ?? 0;
+      const h = it.height || Math.abs(it.transform?.[3] || 10) || 10;
+      if (prev) {
+        const sameLine = Math.abs(y - prev.y) < Math.max(h, prev.h) * 0.45 && x >= prev.x - 2;
+        if (!sameLine) {
+          if (!out.endsWith('\n') && !out.endsWith(' ')) out += '\n';
+        } else {
+          const gap = x - (prev.x + prev.w);
+          const needSpace = gap > Math.max(1.2, Math.min(h, prev.h) * 0.16);
+          if (needSpace && !/\s$/.test(out) && !/^\s/.test(str)) out += ' ';
+        }
+      }
+      out += str;
+      if (it.hasEOL && !out.endsWith('\n')) out += '\n';
+      prev = { x, y, w, h };
+    }
+    return cleanHighlightText(out, false);
+  }
+
+  function repairSnippetFromPage(snippet, pageText) {
+    const clean = cleanHighlightText(snippet, false);
+    if (!clean || !pageText) return clean;
+    const idx = pageText.indexOf(clean);
+    if (idx < 0) return clean;
+    let start = idx;
+    if (start > 0 && /\p{L}/u.test(pageText[start - 1])) {
+      while (start > 0 && /[\p{L}\p{N}]/u.test(pageText[start - 1])) start--;
+    }
+    let end = idx + clean.length;
+    if (end < pageText.length && !/[.,;:!?\u2026\u201D\u2019)\]]$/.test(clean) && /\p{L}/u.test(pageText[end])) {
+      while (end < pageText.length && /\p{L}/u.test(pageText[end])) end++;
+    }
+    return pageText.slice(start, end);
+  }
+
+  function extractTextForAnnotation(a, tcItems, fullPageText) {
+    const boxes = [];
+    if (Array.isArray(a.quadPoints) && a.quadPoints.length >= 8) {
+      for (let i = 0; i + 7 < a.quadPoints.length; i += 8) {
+        const xs = [a.quadPoints[i], a.quadPoints[i + 2], a.quadPoints[i + 4], a.quadPoints[i + 6]];
+        const ys = [a.quadPoints[i + 1], a.quadPoints[i + 3], a.quadPoints[i + 5], a.quadPoints[i + 7]];
+        boxes.push([Math.min(...xs) - 2, Math.min(...ys), Math.max(...xs) + 2, Math.max(...ys)]);
+      }
+    } else if (a.rect && a.rect.length >= 4) {
+      const r = a.rect;
+      boxes.push([Math.min(r[0], r[2]) - 2, Math.min(r[1], r[3]), Math.max(r[0], r[2]) + 2, Math.max(r[1], r[3])]);
+    }
+    const hits = (tcItems || []).filter(t => {
+      if (!t.str) return false;
+      const tx0 = t.transform?.[4] ?? 0;
+      const ty0 = t.transform?.[5] ?? 0;
+      const tx1 = tx0 + (t.width || 0);
+      const ty1 = ty0 + Math.max(t.height || 8, 8);
+      const tyMid = (ty0 + ty1) / 2;
+      return boxes.some(b => tx0 < b[2] && tx1 > b[0] && tyMid >= b[1] && tyMid <= b[3]);
+    });
+    const joined = joinPdfTextItems(hits);
+    return repairSnippetFromPage(joined, fullPageText);
+  }
+
+  async function scanPdfDocument(doc, onProgress, pageTextCache) {
     const embedded = [];
     const total = doc.numPages || 0;
     const wanted = new Set(['Highlight', 'Underline', 'Squiggly', 'StrikeOut', 'Text', 'FreeText']);
@@ -223,17 +294,21 @@
         const vp = p.getViewport({ scale: 1 });
         const pageH = vp.height || 1;
         let tc = null;
+        let fullPageText = pageTextCache?.get(i) || '';
 
         for (const a of relevant) {
           const r = a.rect;
           if (!r || r.length < 4) continue;
           let text = a.contentsObj?.str || a.contents || '';
           if (!text) {
-            if (!tc) tc = await p.getTextContent();
-            text = (tc.items || [])
-              .filter(t => t.str && t.transform[4] < r[2] && t.transform[4] + t.width > r[0] && t.transform[5] < r[3] && t.transform[5] + t.height > r[1])
-              .map(t => t.str)
-              .join(' ');
+            if (!tc) {
+              tc = await p.getTextContent();
+              if (!fullPageText) {
+                fullPageText = joinPdfTextItems(tc.items);
+                if (pageTextCache) pageTextCache.set(i, fullPageText);
+              }
+            }
+            text = extractTextForAnnotation(a, tc.items, fullPageText);
           }
           const c = a.color;
           const color = c && c.length >= 3
@@ -256,6 +331,32 @@
       }
     }
     return embedded;
+  }
+
+  async function repairPdfHighlights(doc, b, pageTextCache) {
+    if (!doc || !b || !Array.isArray(b.highlights) || !b.highlights.length) return false;
+    const cache = pageTextCache || new Map();
+    const pages = new Set(b.highlights.map(h => Number(h.page)).filter(Boolean));
+    for (const pg of pages) {
+      if (cache.has(pg)) continue;
+      try {
+        const p = await doc.getPage(pg);
+        const tc = await p.getTextContent();
+        cache.set(pg, joinPdfTextItems(tc.items));
+      } catch {}
+    }
+    let changed = false;
+    for (const h of b.highlights) {
+      const pgText = cache.get(Number(h.page));
+      if (!pgText || !h.text) continue;
+      const cleaned = cleanHighlightText(h.text, false);
+      const repaired = repairSnippetFromPage(cleaned, pgText);
+      if (repaired && repaired !== cleaned) {
+        h.text = repaired;
+        changed = true;
+      }
+    }
+    return changed;
   }
 
   function getAppState() {
@@ -327,6 +428,7 @@
     }
 
     // PDF book
+    const pageTextCache = new Map();
     const state = getAppState();
     let docToUse = null;
     let tempDoc = null;
@@ -342,9 +444,13 @@
 
       if (docToUse) {
         outline = await extractPdfOutline(docToUse);
-        if (!Array.isArray(b.embedded) || tempDoc) {
-          const scanned = await scanPdfDocument(docToUse, opts.onProgress);
+        if (!Array.isArray(b.embedded) || !b.embedded.length || tempDoc || opts.rescanEmbedded) {
+          const scanned = await scanPdfDocument(docToUse, opts.onProgress, pageTextCache);
           if (scanned.length) b.embedded = scanned;
+        }
+        const repaired = await repairPdfHighlights(docToUse, b, pageTextCache);
+        if (repaired && typeof root.save === 'function') {
+          try { await root.save(b); } catch {}
         }
       }
     } finally {
@@ -904,6 +1010,10 @@
   const api = {
     classifyColor,
     cleanHighlightText,
+    joinPdfTextItems,
+    repairSnippetFromPage,
+    extractTextForAnnotation,
+    repairPdfHighlights,
     normalizeForCompare,
     dedupeItems,
     extractPdfOutline,
