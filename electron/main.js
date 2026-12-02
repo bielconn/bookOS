@@ -242,22 +242,6 @@ function getAppDataDir() {
   return dir;
 }
 
-function getDefaultBooksFolder() {
-  const home = process.env.USERPROFILE || process.env.HOME || 'C:\\Users\\user';
-  const candidates = [
-    path.join(home, 'Downloads', 'Pessoal', 'Livros PDF'),
-    path.join(home, 'Downloads', 'Livros PDF')
-  ];
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
-        return candidate;
-      }
-    } catch {}
-  }
-  return '';
-}
-
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1280,
@@ -290,15 +274,10 @@ function createWindow() {
 // IPC HANDLERS - EQUIVALENTES AOS COMANDOS NATIVOS RUST
 // -------------------------------------------------------------
 
-ipcMain.handle('get_default_books_folder', async () => {
-  return getDefaultBooksFolder();
-});
-
 ipcMain.handle('pick_folder', async () => {
-  const defaultInitial = getDefaultBooksFolder();
   const result = await dialog.showOpenDialog(mainWindow, {
     title: 'Selecione a pasta de livros do BookOS',
-    defaultPath: defaultInitial || undefined,
+    defaultPath: app.getPath('downloads'),
     properties: ['openDirectory']
   });
 
@@ -482,8 +461,7 @@ ipcMain.handle('export_backup', async (event, { destinationPath }) => {
 
   let dest = destinationPath;
   if (!dest) {
-    const home = process.env.USERPROFILE || process.env.HOME || 'C:\\Users\\user';
-    dest = path.join(home, 'Downloads', 'BookOS_Backup.json');
+    dest = path.join(app.getPath('downloads'), 'BookOS_Backup.json');
   }
 
   await fs.promises.copyFile(sourceFile, dest);

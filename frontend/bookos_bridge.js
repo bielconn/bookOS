@@ -290,16 +290,6 @@ async function nativeInit() {
             }
         }
 
-        // Pasta padrão caso nenhuma exista ou a pasta anterior tenha sido movida
-        if (!appConfig.library_folder || !folderExists) {
-            const defFolder = await universalInvoke('get_default_books_folder');
-            if (defFolder) {
-                appConfig.library_folder = defFolder;
-                await nativeSaveConfig();
-                folderExists = true;
-            }
-        }
-        
         // Se temos pasta vinculada válida, escanear e iniciar monitoramento em tempo real
         if (appConfig.library_folder && folderExists) {
             await nativeScanAndSync(appConfig.library_folder);
@@ -730,7 +720,7 @@ async function generateCoverSilently(b) {
 async function nativeResolveOriginal(b) {
     if (b.path) return b.path;
     
-    const folder = appConfig.library_folder || await universalInvoke('get_default_books_folder');
+    const folder = appConfig.library_folder;
     if (!folder) throw new Error('Vincule a pasta dos PDFs na biblioteca.');
     
     const files = await universalInvoke('scan_folder', { folderPath: folder });
