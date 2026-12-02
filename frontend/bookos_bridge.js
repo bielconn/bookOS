@@ -18,6 +18,101 @@ let appConfig = {
     books: []
 };
 
+const normPath = p => String(p || '').trim().toLowerCase().replace(/\//g, '\\');
+const normBookTitle = s => String(s || '').normalize('NFC').trim().toLowerCase().replace(/\.(pdf|epub)$/i, '');
+
+function mergeUniqueBy(arrA = [], arrB = [], keyFn) {
+    const out = [];
+    const seen = new Set();
+    for (const item of [...arrA, ...arrB]) {
+        const k = keyFn(item);
+        if (!seen.has(k)) {
+            seen.add(k);
+            out.push(item);
+        }
+    }
+    return out;
+}
+
+function bookScore(b) {
+    return (b.completed ? 10000 : 0) +
+           ((b.highlights?.length || 0) * 100) +
+           ((b.notes?.length || 0) * 100) +
+           ((b.epMarks?.length || 0) * 100) +
+           ((b.marks?.length || 0) * 20) +
+           (b.cover ? 10 : 0) +
+           (Number(b.page) || 1);
+}
+
+function mergeBookRecords(a, b) {
+    const [primary, secondary] = bookScore(a) >= bookScore(b) ? [a, b] : [b, a];
+    const merged = {
+        ...secondary,
+        ...primary,
+        path: primary.path || secondary.path,
+        size: primary.size || secondary.size,
+        lastModified: primary.lastModified || secondary.lastModified,
+        sourceKey: primary.sourceKey || secondary.sourceKey,
+        cover: primary.cover || secondary.cover,
+        author: primary.author || secondary.author,
+        total: Math.max(Number(primary.total) || 0, Number(secondary.total) || 0) || 1,
+        completed: Boolean(primary.completed || secondary.completed),
+        highlights: mergeUniqueBy(primary.highlights, secondary.highlights, h => `${h.page}|${h.color}|${h.text}|${JSON.stringify(h.rects || [])}`),
+        notes: mergeUniqueBy(primary.notes, secondary.notes, n => `${n.page}|${n.text}`),
+        marks: Array.from(new Set([...(primary.marks || []), ...(secondary.marks || [])])),
+        epMarks: mergeUniqueBy(primary.epMarks, secondary.epMarks, m => `${m.cfi}|${m.text}|${m.note || ''}`)
+    };
+    if (!merged.completed) {
+        merged.page = Math.max(Number(primary.page) || 1, Number(secondary.page) || 1);
+    }
+    return merged;
+}
+
+function deduplicateBooks() {
+    const byKey = new Map();
+    for (const b of books) {
+        const pKey = b.path ? 'p:' + normPath(b.path) : '';
+        const tKey = 't:' + (b.format || 'pdf') + ':' + normBookTitle(b.pdf?.name || b.title);
+        const key = pKey || tKey;
+        if (byKey.has(key)) {
+            byKey.set(key, mergeBookRecords(byKey.get(key), b));
+        } else {
+            byKey.set(key, b);
+        }
+    }
+    const deduped = Array.from(byKey.values());
+    const changed = deduped.length !== books.length;
+    books = deduped;
+    return changed;
+}
+
+function cloneSerializableBook(b) {
+    const copy = { ...b };
+    if (copy.pdf && typeof Blob !== 'undefined' && !(copy.pdf instanceof Blob)) {
+        delete copy.pdf;
+    }
+    return copy;
+}
+
+async function syncIndexedDB() {
+    if (typeof db === 'undefined' || !db) return;
+    try {
+        await new Promise((resolve) => {
+            const t = db.transaction('books', 'readwrite');
+            const store = t.objectStore('books');
+            store.clear();
+            for (const b of books) {
+                store.put(cloneSerializableBook(b));
+            }
+            t.oncomplete = resolve;
+            t.onerror = resolve;
+            t.onabort = resolve;
+        });
+    } catch (e) {
+        console.warn('Falha ao sincronizar IndexedDB:', e);
+    }
+}
+
 async function nativeInit() {
     if (!isTauri) return false;
     try {
@@ -25,32 +120,31 @@ async function nativeInit() {
         if (loaded && typeof loaded === 'object') {
             appConfig = loaded;
             if (Array.isArray(loaded.books) && loaded.books.length > 0) {
-                // Preencher lista de livros caso a memória do IndexedDB esteja vazia ou incompleta
                 if (books.length === 0) {
                     books = loaded.books;
                 } else {
-                    // Mesclar metadados nativos com livros já em memória
                     for (const lb of loaded.books) {
-                        const existing = books.find(b => b.id === lb.id || (lb.path && b.path === lb.path));
+                        const existing = books.find(b =>
+                            b.id === lb.id ||
+                            (lb.path && b.path && normPath(b.path) === normPath(lb.path)) ||
+                            ((lb.format || 'pdf') === (b.format || 'pdf') && normBookTitle(lb.pdf?.name || lb.title) === normBookTitle(b.pdf?.name || b.title))
+                        );
                         if (existing) {
-                            if (lb.path && !existing.path) existing.path = lb.path;
-                            if (lb.size && !existing.size) existing.size = lb.size;
-                            if (lb.lastModified) existing.lastModified = lb.lastModified;
-                            if (lb.highlights?.length && !existing.highlights?.length) existing.highlights = lb.highlights;
-                            if (lb.notes?.length && !existing.notes?.length) existing.notes = lb.notes;
-                            if (lb.marks?.length && !existing.marks?.length) existing.marks = lb.marks;
-                            if (typeof lb.completed === 'boolean') existing.completed = lb.completed;
+                            const merged = mergeBookRecords(existing, lb);
+                            Object.assign(existing, merged);
                         } else {
                             books.push(lb);
                         }
                     }
                 }
-                for (const b of books) {
-                    hydrateBook(b);
-                }
             }
         }
-        
+
+        const dedupedOnLoad = deduplicateBooks();
+        for (const b of books) {
+            hydrateBook(b);
+        }
+
         // Pasta padrão prioritária do AGENTS.md
         if (!appConfig.library_folder) {
             const defFolder = await tauriInvoke('get_default_books_folder');
@@ -64,13 +158,16 @@ async function nativeInit() {
         if (appConfig.library_folder) {
             await nativeScanAndSync(appConfig.library_folder);
         } else {
-            // Tenta associar livros antigos mesmo sem pasta salva usando pasta padrão
             const defFolder = await tauriInvoke('get_default_books_folder');
             if (defFolder) {
                 appConfig.library_folder = defFolder;
                 await nativeScanAndSync(defFolder);
             }
         }
+        if (dedupedOnLoad) {
+            await nativeSaveConfig();
+        }
+        await syncIndexedDB();
         return true;
     } catch (e) {
         console.error('Erro na inicialização nativa:', e);
@@ -174,7 +271,7 @@ async function nativeScanAndSync(folderPath) {
         // 2. Adicionar novos livros encontrados que ainda não estão na coleção
         for (const f of files) {
             const fNorm = normalize(f.name);
-            let existing = books.find(b => b.path === f.path || (b.format === f.format && normalize(b.pdf?.name || b.title) === fNorm));
+            let existing = books.find(b => (b.path && normPath(b.path) === normPath(f.path)) || (b.format === f.format && normalize(b.pdf?.name || b.title) === fNorm));
             if (!existing) {
                 const newBook = {
                     id: 'book_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8),
@@ -205,6 +302,8 @@ async function nativeScanAndSync(folderPath) {
             }
         }
         
+        deduplicateBooks();
+
         // Garantir que todos os livros sem capa tenham capa gerada
         for (const b of books) {
             if (!b.cover && b.path) {
@@ -214,6 +313,7 @@ async function nativeScanAndSync(folderPath) {
 
         appConfig.library_folder = folderPath;
         await nativeSaveConfig();
+        await syncIndexedDB();
         home();
         if (added > 0 || linked > 0) {
             status.textContent = `${added} novos livros, ${linked} livros vinculados à pasta.`;
@@ -603,3 +703,5 @@ window.nativeScanAndSync = nativeScanAndSync;
 window.nativeResolveOriginal = nativeResolveOriginal;
 window.nativeSavePDFAnnotations = nativeSavePDFAnnotations;
 window.nativeExportVersionedCopy = b=>nativeSavePDFAnnotations(b,true);
+window.cloneSerializableBook = cloneSerializableBook;
+window.deduplicateBooks = deduplicateBooks;
