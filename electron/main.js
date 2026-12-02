@@ -272,20 +272,36 @@ ipcMain.handle('import_backup', async (event, { sourcePath }) => {
 
 ipcMain.handle('save_summary_file', async (event, { content, defaultFileName, format }) => {
   const isText = format === 'txt' || format === 'text';
-  const ext = isText ? 'txt' : 'md';
+  const isHtml = format === 'html';
+  const ext = isHtml ? 'html' : (isText ? 'txt' : 'md');
   const safeName = String(defaultFileName || `resumo.${ext}`).replace(/[<>:"/\\|?*]+/g, '_');
+  const filters = isHtml
+    ? [{ name: 'Landing Page (.html)', extensions: ['html'] }, { name: 'Markdown (.md)', extensions: ['md'] }, { name: 'Texto (.txt)', extensions: ['txt'] }]
+    : isText
+      ? [{ name: 'Texto (.txt)', extensions: ['txt'] }, { name: 'Markdown (.md)', extensions: ['md'] }, { name: 'Landing Page (.html)', extensions: ['html'] }]
+      : [{ name: 'Markdown (.md)', extensions: ['md'] }, { name: 'Texto (.txt)', extensions: ['txt'] }, { name: 'Landing Page (.html)', extensions: ['html'] }];
   const res = await dialog.showSaveDialog(mainWindow, {
     title: 'Salvar resumo das marcações',
     defaultPath: safeName,
-    filters: isText
-      ? [{ name: 'Texto (.txt)', extensions: ['txt'] }, { name: 'Markdown (.md)', extensions: ['md'] }]
-      : [{ name: 'Markdown (.md)', extensions: ['md'] }, { name: 'Texto (.txt)', extensions: ['txt'] }]
+    filters
   });
   if (res.canceled || !res.filePath) {
     return { canceled: true };
   }
   await fs.promises.writeFile(res.filePath, String(content || ''), 'utf8');
   return { canceled: false, path: res.filePath };
+});
+
+ipcMain.handle('open_summary_html', async (event, { html, defaultFileName }) => {
+  const rawName = String(defaultFileName || 'resumo.html').replace(/[<>:"/\\|?*]+/g, '_');
+  const fileName = rawName.toLowerCase().endsWith('.html') ? rawName : rawName + '.html';
+  const tempPath = path.join(app.getPath('temp'), fileName);
+  await fs.promises.writeFile(tempPath, String(html || ''), 'utf8');
+  const errMsg = await shell.openPath(tempPath);
+  if (errMsg) {
+    throw new Error(errMsg);
+  }
+  return { path: tempPath };
 });
 
 // -------------------------------------------------------------

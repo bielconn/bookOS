@@ -141,7 +141,8 @@ body:has(#grid.flow){background:#0b1220}body:has(#grid.flow) main{padding:0}body
 .side-summary-btn{width:100%;margin:4px 0 8px;padding:7px 10px;border:1px solid #d4d4d8;background:#fff;color:#18181b;border-radius:7px;font:600 12px/1.2 sans-serif;cursor:pointer;text-align:center}
 .side-summary-btn:hover{border-color:#79b9ff;background:#f4f4f5}
 .summary-backdrop{position:fixed;inset:0;z-index:9999;background:rgba(5,9,18,.78);display:flex;align-items:center;justify-content:center;padding:20px}
-.summary-modal{width:min(860px,100%);max-height:90vh;display:flex;flex-direction:column;gap:12px;background:#0e1522;color:#e8eefc;border:1px solid #24334d;border-radius:14px;padding:18px 20px}
+.summary-modal{width:min(860px,100%);max-height:92vh;display:flex;flex-direction:column;gap:12px;background:#0e1522;color:#e8eefc;border:1px solid #24334d;border-radius:14px;padding:18px 20px}
+.summary-modal.is-landing{width:min(1020px,100%)}
 .summary-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px}
 .summary-head h2{margin:0;font-size:18px;font-weight:700;color:#f8fafc}
 .summary-sub{margin:4px 0 0;font-size:12.5px;color:#94a3b8}
@@ -160,6 +161,9 @@ body:has(#grid.flow){background:#0b1220}body:has(#grid.flow) main{padding:0}body
 .summary-stats{font-size:12px;color:#94a3b8}
 #summaryPreview{width:100%;height:340px;min-height:200px;resize:vertical;box-sizing:border-box;background:#ffffff;color:#111827;border:1px solid #cbd5e1;border-radius:10px;padding:14px 16px;font:400 13.5px/1.6 'Segoe UI',system-ui,sans-serif;outline:none}
 #summaryPreview:focus{border-color:#79b9ff}
+#summaryPreview[hidden]{display:none}
+#summaryHtmlPreview{width:100%;height:430px;min-height:260px;box-sizing:border-box;background:#ffffff;border:1px solid #cbd5e1;border-radius:10px;display:block}
+#summaryHtmlPreview[hidden]{display:none}
 .summary-foot{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
 .summary-foot button{border:1px solid #24334d;background:#131c2e;color:#e8eefc;border-radius:8px;padding:8px 14px;font:600 13px/1.2 sans-serif;cursor:pointer}
 .summary-foot button:hover:not(:disabled){border-color:#79b9ff;color:#fff}

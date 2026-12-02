@@ -549,6 +549,10 @@
     return buildExtractedResult(b, deduped, rawItems, outline);
   }
 
+  function isSafeImageDataUrl(val) {
+    return typeof val === 'string' && /^data:image\/(?:png|jpeg|jpg|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(val.trim());
+  }
+
   function buildExtractedResult(book, dedupedItems, rawItems, outline) {
     return {
       book: {
@@ -557,7 +561,8 @@
         author: book.author || '',
         format: book.format || 'pdf',
         total: book.total || 0,
-        completed: !!book.completed
+        completed: !!book.completed,
+        cover: isSafeImageDataUrl(book.cover) ? book.cover.trim() : ''
       },
       outline: outline || [],
       items: dedupedItems,
@@ -587,6 +592,355 @@
     return item.page > 0 ? 'p. ' + item.page : '';
   }
 
+  function escHtml(s) {
+    return String(s ?? '').replace(/[&<>"']/g, m => ({
+      '&': '&amp;',
+      '<': '&lt;',
+      '>': '&gt;',
+      '"': '&quot;',
+      "'": '&#39;'
+    }[m]));
+  }
+
+  function groupFilteredItems(extracted, filtered, opts) {
+    const isEpub = extracted.book?.format === 'epub';
+    const groups = [];
+
+    if (opts.groupBy === 'flow') {
+      const buckets = new Map();
+      for (const it of filtered) {
+        const key = it.sectionTitle || 'Trechos selecionados';
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(it);
+      }
+      const multipleSections = buckets.size > 1 || (buckets.size === 1 && !buckets.has('Trechos selecionados'));
+      for (const [secTitle, list] of buckets.entries()) {
+        groups.push({
+          title: multipleSections ? secTitle : 'Resumo em leitura contínua',
+          showHeadingInText: multipleSections,
+          items: list
+        });
+      }
+      return groups;
+    }
+
+    if (opts.groupBy === 'page') {
+      const buckets = new Map();
+      for (const it of filtered) {
+        const key = it.page > 0 ? (isEpub ? 'Seção ' + it.page : 'Página ' + it.page) : 'Sem página';
+        if (!buckets.has(key)) buckets.set(key, []);
+        buckets.get(key).push(it);
+      }
+      for (const [pgLabel, list] of buckets.entries()) {
+        const sec = list.find(x => x.sectionTitle)?.sectionTitle;
+        groups.push({
+          title: sec ? pgLabel + ' — ' + sec : pgLabel,
+          showHeadingInText: true,
+          items: list
+        });
+      }
+      return groups;
+    }
+
+    if (opts.groupBy === 'color') {
+      const orderKeys = ['yellow', 'green', 'blue', 'red', 'other', 'note'];
+      const buckets = new Map();
+      for (const k of orderKeys) buckets.set(k, []);
+      for (const it of filtered) {
+        const k = it.kind === 'note' ? 'note' : (buckets.has(it.colorKey) ? it.colorKey : 'other');
+        buckets.get(k).push(it);
+      }
+      for (const k of orderKeys) {
+        const list = buckets.get(k);
+        if (!list.length) continue;
+        const label = COLOR_META[k]?.label || 'Outros';
+        groups.push({
+          title: label + ' (' + list.length + ')',
+          showHeadingInText: true,
+          items: list
+        });
+      }
+      return groups;
+    }
+
+    const buckets = new Map();
+    for (const it of filtered) {
+      const key = it.sectionTitle || (extracted.outline?.length ? 'Início / Pré-textuais' : 'Marcações em ordem de leitura');
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(it);
+    }
+    for (const [secTitle, list] of buckets.entries()) {
+      groups.push({
+        title: secTitle,
+        showHeadingInText: true,
+        items: list
+      });
+    }
+    return groups;
+  }
+
+  function buildFlowBlocks(list, isEpub, includePages, includeNotes) {
+    const blocks = [];
+    let paragraph = [];
+    let lastPage = null;
+
+    const flushPara = () => {
+      if (!paragraph.length) return;
+      blocks.push({ kind: 'para', parts: paragraph });
+      paragraph = [];
+    };
+
+    for (const it of list) {
+      if (it.kind === 'note') {
+        flushPara();
+        blocks.push({ kind: 'note', text: it.text, loc: formatLocationLabel(it, isEpub, includePages), item: it });
+        lastPage = it.page;
+        continue;
+      }
+      if (it.kind === 'bookmark') continue;
+
+      if (lastPage !== null && it.page - lastPage > 2 && paragraph.length >= 2) {
+        flushPara();
+      }
+      const loc = formatLocationLabel(it, isEpub, includePages);
+      let sentence = it.text;
+      if (!/[.!?…]["”’')\]]*$/.test(sentence)) sentence += '.';
+      if (loc) sentence += ' (' + loc + ')';
+      paragraph.push({ sentence, item: it });
+
+      if (includeNotes && it.note) {
+        flushPara();
+        blocks.push({ kind: 'note', text: it.note, loc: '', item: it });
+      } else if (paragraph.length >= 4) {
+        flushPara();
+      }
+      lastPage = it.page;
+    }
+    flushPara();
+    return blocks;
+  }
+
+  function buildLandingPageHtml(extracted, filtered, groups, stats, opts) {
+    const book = extracted.book || {};
+    const title = book.title || 'Livro';
+    const author = book.author || '';
+    const isEpub = book.format === 'epub';
+    const unitLabel = isEpub ? 'Seções' : 'Páginas';
+    const colorDisplay = {
+      yellow: { label: 'Amarelo', stroke: '#eab308', bg: '#fefce8' },
+      green: { label: 'Verde', stroke: '#22c55e', bg: '#f0fdf4' },
+      blue: { label: 'Azul', stroke: '#3b82f6', bg: '#eff6ff' },
+      red: { label: 'Vermelho', stroke: '#ef4444', bg: '#fef2f2' },
+      other: { label: 'Outros', stroke: '#a16207', bg: '#fafaf9' },
+      note: { label: 'Notas', stroke: '#8b5cf6', bg: '#f5f3ff' }
+    };
+
+    const totalHighlights = Math.max(1, stats.highlightCount);
+    const barSegments = ['yellow', 'green', 'blue', 'red', 'other']
+      .filter(k => (stats.colorCounts[k] || 0) > 0)
+      .map(k => {
+        const pct = ((stats.colorCounts[k] / totalHighlights) * 100).toFixed(2);
+        return `<span title="${escHtml(colorDisplay[k].label)}: ${stats.colorCounts[k]}" style="width:${pct}%;background:${colorDisplay[k].stroke}"></span>`;
+      }).join('');
+
+    const filterBtns = [
+      { key: 'all', label: 'Todas', count: filtered.length, dot: '' },
+      { key: 'yellow', label: 'Amarelo', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'yellow').length, dot: '#eab308' },
+      { key: 'green', label: 'Verde', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'green').length, dot: '#22c55e' },
+      { key: 'blue', label: 'Azul', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'blue').length, dot: '#3b82f6' },
+      { key: 'red', label: 'Vermelho', count: filtered.filter(x => x.kind === 'highlight' && x.colorKey === 'red').length, dot: '#ef4444' },
+      { key: 'note', label: 'Notas', count: filtered.filter(x => x.kind === 'note' || !!x.note).length, dot: '#8b5cf6' }
+    ].filter(b => b.key === 'all' || b.count > 0)
+      .map(b => `<button type="button" class="lp-chip${b.key === 'all' ? ' is-on' : ''}" data-filter="${escHtml(b.key)}">${b.dot ? `<i style="background:${b.dot}"></i>` : ''}${escHtml(b.label)} <span>${b.count}</span></button>`)
+      .join('');
+
+    const tocHtml = groups.length > 1
+      ? `<nav class="lp-toc" aria-label="Índice do resumo"><div class="lp-toc-title">Índice (${groups.length} seções)</div><div class="lp-toc-list">${groups.map((g, idx) => `<a href="#sec-${idx}">${escHtml(g.title)} <span>${g.items.length}</span></a>`).join('')}</div></nav>`
+      : '';
+
+    const sectionsHtml = !filtered.length
+      ? '<div class="lp-empty">Nenhuma marcação corresponde aos filtros selecionados.</div>'
+      : groups.map((g, idx) => {
+          let bodyHtml = '';
+          if (opts.groupBy === 'flow') {
+            const blocks = buildFlowBlocks(g.items, isEpub, opts.includePages, opts.includeNotes);
+            bodyHtml = '<div class="lp-flow-card">' + blocks.map(blk => {
+              if (blk.kind === 'note') {
+                const cKey = blk.item.kind === 'note' ? 'note' : blk.item.colorKey;
+                return `<div class="lp-note lp-item" data-color="${escHtml(cKey)}" data-note="1"><strong>Nota${blk.loc ? ' · ' + escHtml(blk.loc) : ''}:</strong> ${escHtml(blk.text)}</div>`;
+              }
+              return `<p class="lp-flow-p lp-item" data-color="all">${blk.parts.map(pt => `<span class="lp-inline" data-color="${escHtml(pt.item.colorKey)}">${escHtml(pt.sentence)}</span>`).join(' ')}</p>`;
+            }).join('') + '</div>';
+          } else {
+            bodyHtml = '<div class="lp-cards">' + g.items.map(it => {
+              const loc = formatLocationLabel(it, isEpub, opts.includePages);
+              const cKey = it.kind === 'note' ? 'note' : (colorDisplay[it.colorKey] ? it.colorKey : 'other');
+              const pal = colorDisplay[cKey] || colorDisplay.other;
+              const badge = it.kind === 'note' ? 'Nota' : (it.kind === 'bookmark' ? 'Marcador' : pal.label);
+              const noteHtml = opts.includeNotes && it.note
+                ? `<div class="lp-note"><strong>Nota:</strong> ${escHtml(it.note)}</div>`
+                : '';
+              return `<article class="lp-card lp-item" data-color="${escHtml(cKey)}" data-note="${it.kind === 'note' || it.note ? '1' : '0'}" style="--accent:${pal.stroke};--tint:${pal.bg}">
+                <div class="lp-card-top">
+                  <span class="lp-badge"><i style="background:${pal.stroke}"></i>${escHtml(badge)}</span>
+                  ${loc ? `<span class="lp-loc">${escHtml(loc)}</span>` : ''}
+                </div>
+                <blockquote>${escHtml(it.text)}</blockquote>
+                ${noteHtml}
+              </article>`;
+            }).join('') + '</div>';
+          }
+          return `<section class="lp-section" id="sec-${idx}">
+            <header class="lp-sec-head">
+              <h2>${escHtml(g.title)}</h2>
+              <span>${g.items.length} ${g.items.length === 1 ? 'item' : 'itens'}</span>
+            </header>
+            ${bodyHtml}
+          </section>`;
+        }).join('');
+
+    const safeCover = isSafeImageDataUrl(book.cover) ? book.cover.trim() : '';
+    const coverHtml = safeCover
+      ? `<div class="lp-cover"><img src="${escHtml(safeCover)}" alt="Capa de ${escHtml(title)}"></div>`
+      : '';
+
+    return `<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Resumo — ${escHtml(title)}</title>
+<style>
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:#f8fafc;color:#0f172a;font:400 15px/1.6 'Segoe UI',system-ui,-apple-system,sans-serif;-webkit-font-smoothing:antialiased}
+.lp-wrap{max-width:920px;margin:0 auto;padding:28px 20px 56px}
+.lp-hero{background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:26px;display:flex;gap:24px;align-items:center}
+.lp-cover{flex:0 0 116px;width:116px;aspect-ratio:2/3;border-radius:8px;overflow:hidden;border:1px solid #e2e8f0;background:#f1f5f9}
+.lp-cover img{width:100%;height:100%;object-fit:cover;display:block}
+.lp-hero-body{flex:1;min-width:0}
+.lp-tags{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:10px}
+.lp-tag{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;font:600 11px/1.3 system-ui;letter-spacing:.3px;background:#f1f5f9;color:#334155;border:1px solid #e2e8f0}
+.lp-tag.is-done{background:#ecfdf5;color:#047857;border-color:#a7f3d0}
+.lp-hero h1{margin:0;font:700 clamp(21px,3vw,29px)/1.2 Georgia,'Times New Roman',serif;color:#0f172a}
+.lp-author{margin:6px 0 0;color:#475569;font-size:14.5px}
+.lp-stats{display:flex;flex-wrap:wrap;gap:12px;margin-top:18px}
+.lp-stat{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:8px 14px;min-width:100px}
+.lp-stat strong{display:block;font-size:19px;font-weight:700;color:#0f172a;line-height:1.15}
+.lp-stat span{font-size:11.5px;color:#64748b}
+.lp-bar{display:flex;height:6px;border-radius:999px;overflow:hidden;background:#e2e8f0;margin-top:14px;gap:1px}
+.lp-bar span{display:block;height:100%}
+.lp-toolbar{position:sticky;top:10px;z-index:20;margin-top:18px;background:rgba(255,255,255,.96);border:1px solid #e2e8f0;border-radius:12px;padding:10px 12px;display:flex;flex-wrap:wrap;gap:8px 10px;align-items:center}
+.lp-search{flex:1 1 200px;min-width:160px;height:34px;border:1px solid #cbd5e1;border-radius:8px;padding:0 11px;font:400 13px/1.2 system-ui;color:#0f172a;background:#fff;outline:none}
+.lp-search:focus{border-color:#3b82f6}
+.lp-chips{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.lp-chip{display:inline-flex;align-items:center;gap:5px;border:1px solid #cbd5e1;background:#fff;color:#334155;border-radius:999px;padding:5px 10px;font:600 12px/1.1 system-ui;cursor:pointer}
+.lp-chip:hover{border-color:#64748b;color:#0f172a}
+.lp-chip.is-on{background:#0f172a;border-color:#0f172a;color:#fff}
+.lp-chip i{width:8px;height:8px;border-radius:50%;display:inline-block}
+.lp-chip span{opacity:.75;font-weight:500}
+.lp-print{border:1px solid #cbd5e1;background:#f8fafc;color:#0f172a;border-radius:8px;padding:6px 12px;font:600 12px/1.2 system-ui;cursor:pointer}
+.lp-print:hover{border-color:#3b82f6;background:#eff6ff}
+.lp-toc{margin-top:18px;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:14px 16px}
+.lp-toc-title{font:700 12px/1.2 system-ui;text-transform:uppercase;letter-spacing:.5px;color:#64748b;margin-bottom:10px}
+.lp-toc-list{display:flex;flex-wrap:wrap;gap:6px}
+.lp-toc-list a{display:inline-flex;align-items:center;gap:6px;text-decoration:none;color:#1e293b;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:4px 10px;font-size:12.5px}
+.lp-toc-list a:hover{border-color:#3b82f6;color:#1d4ed8}
+.lp-toc-list a span{font-size:11px;color:#64748b}
+.lp-section{margin-top:26px}
+.lp-sec-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;padding-bottom:8px;margin-bottom:12px;border-bottom:2px solid #e2e8f0}
+.lp-sec-head h2{margin:0;font:700 18px/1.3 Georgia,'Times New Roman',serif;color:#0f172a}
+.lp-sec-head span{font-size:12px;color:#64748b;white-space:nowrap}
+.lp-cards{display:flex;flex-direction:column;gap:10px}
+.lp-card{background:#fff;border:1px solid #e2e8f0;border-left:4px solid var(--accent,#eab308);border-radius:10px;padding:14px 16px}
+.lp-card-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px}
+.lp-badge{display:inline-flex;align-items:center;gap:5px;font:600 11px/1.2 system-ui;color:#475569}
+.lp-badge i{width:8px;height:8px;border-radius:50%;display:inline-block}
+.lp-loc{font:600 11.5px/1.2 system-ui;color:#475569;background:#f1f5f9;padding:2px 8px;border-radius:999px}
+.lp-card blockquote{margin:0;font:400 15.5px/1.62 Georgia,'Times New Roman',serif;color:#111827}
+.lp-note{margin-top:10px;padding:8px 11px;border-radius:8px;background:#f5f3ff;border:1px solid #ddd6fe;color:#4c1d95;font-size:13.5px}
+.lp-flow-card{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:20px 24px}
+.lp-flow-p{margin:0 0 14px;font:400 16px/1.75 Georgia,'Times New Roman',serif;color:#111827;text-align:justify}
+.lp-flow-p:last-child{margin-bottom:0}
+.lp-empty{margin-top:24px;background:#fff;border:1px dashed #cbd5e1;border-radius:12px;padding:28px;text-align:center;color:#64748b}
+.lp-footer{margin-top:36px;text-align:center;font-size:12px;color:#64748b}
+.is-hidden{display:none!important}
+@media(max-width:640px){.lp-hero{flex-direction:column;align-items:flex-start;padding:18px}.lp-cover{width:96px;flex-basis:auto}}
+@media print{body{background:#fff}.lp-toolbar,.lp-print{display:none!important}.lp-wrap{max-width:none;padding:0}.lp-card,.lp-flow-card,.lp-hero{break-inside:avoid}}
+</style>
+</head>
+<body>
+<main class="lp-wrap">
+  <header class="lp-hero">
+    ${coverHtml}
+    <div class="lp-hero-body">
+      <div class="lp-tags">
+        <span class="lp-tag">${escHtml((book.format || 'pdf').toUpperCase())}</span>
+        ${book.completed ? '<span class="lp-tag is-done">✓ Concluído</span>' : ''}
+        <span class="lp-tag">Resumo local sem IA</span>
+      </div>
+      <h1>${escHtml(title)}</h1>
+      ${author ? `<p class="lp-author">${escHtml(author)}</p>` : ''}
+      <div class="lp-stats">
+        <div class="lp-stat"><strong>${stats.highlightCount}</strong><span>Destaques</span></div>
+        <div class="lp-stat"><strong>${stats.noteCount}</strong><span>Notas</span></div>
+        <div class="lp-stat"><strong>${stats.pagesCovered}</strong><span>${escHtml(unitLabel)}</span></div>
+      </div>
+      ${barSegments ? `<div class="lp-bar" aria-label="Distribuição por cor">${barSegments}</div>` : ''}
+    </div>
+  </header>
+  <div class="lp-toolbar">
+    <input class="lp-search" id="lpSearch" type="search" placeholder="Filtrar palavras no resumo...">
+    <div class="lp-chips" id="lpChips">${filterBtns}</div>
+    <button type="button" class="lp-print" id="lpPrintBtn">Imprimir / PDF</button>
+  </div>
+  ${tocHtml}
+  <div id="lpContent">${sectionsHtml}</div>
+  <div class="lp-empty is-hidden" id="lpNoMatch">Nenhum trecho encontrado para este filtro.</div>
+  <footer class="lp-footer">BookOS · Resumo gerado localmente sem uso de IA</footer>
+</main>
+<script>
+(function(){
+  var qEl = document.getElementById('lpSearch');
+  var chips = Array.prototype.slice.call(document.querySelectorAll('#lpChips .lp-chip'));
+  var printBtn = document.getElementById('lpPrintBtn');
+  var noMatch = document.getElementById('lpNoMatch');
+  var activeColor = 'all';
+  function applyFilters(){
+    var q = (qEl && qEl.value || '').trim().toLowerCase();
+    var sections = Array.prototype.slice.call(document.querySelectorAll('.lp-section'));
+    var visibleTotal = 0;
+    sections.forEach(function(sec){
+      var items = Array.prototype.slice.call(sec.querySelectorAll('.lp-item'));
+      var visibleInSec = 0;
+      items.forEach(function(it){
+        var c = it.getAttribute('data-color') || '';
+        var hasNote = it.getAttribute('data-note') === '1';
+        var colorOk = activeColor === 'all' || (activeColor === 'note' ? hasNote : (c === activeColor || c === 'all'));
+        var textOk = !q || (it.textContent || '').toLowerCase().indexOf(q) !== -1;
+        var show = colorOk && textOk;
+        it.classList.toggle('is-hidden', !show);
+        if (show) { visibleInSec++; visibleTotal++; }
+      });
+      sec.classList.toggle('is-hidden', visibleInSec === 0);
+    });
+    if (noMatch) noMatch.classList.toggle('is-hidden', visibleTotal > 0 || !sections.length);
+  }
+  if (qEl) qEl.addEventListener('input', applyFilters);
+  chips.forEach(function(btn){
+    btn.addEventListener('click', function(){
+      activeColor = btn.getAttribute('data-filter') || 'all';
+      chips.forEach(function(b){ b.classList.toggle('is-on', b === btn); });
+      applyFilters();
+    });
+  });
+  if (printBtn) printBtn.addEventListener('click', function(){ window.print(); });
+})();
+</script>
+</body>
+</html>`;
+  }
+
   function buildBookSummary(extracted, options) {
     const opts = Object.assign({
       colorFilter: 'all',
@@ -614,6 +968,7 @@
     const noteCount = filtered.filter(x => x.kind === 'note' || !!x.note).length;
     const pagesSet = new Set(filtered.map(x => x.page).filter(Boolean));
     const colorCounts = computeColorCounts(baseItems, opts.includeBookmarks);
+    const groups = groupFilteredItems(extracted, filtered, opts);
 
     const lines = [];
     const title = extracted.book?.title || 'Livro';
@@ -638,18 +993,6 @@
       lines.push('');
     }
 
-    if (!filtered.length) {
-      lines.push('Nenhuma marcação corresponde aos filtros selecionados.');
-      return {
-        text: lines.join('\n').trim() + '\n',
-        itemCount: 0,
-        highlightCount: 0,
-        noteCount: 0,
-        pagesCovered: 0,
-        colorCounts
-      };
-    }
-
     function pushItemBullet(it) {
       const loc = formatLocationLabel(it, isEpub, opts.includePages);
       const locSuffix = loc ? ' (' + loc + ')' : '';
@@ -671,111 +1014,42 @@
       }
     }
 
-    if (opts.groupBy === 'flow') {
-      // Continuous condensed prose summary grouped by chapter (or single flow)
-      const buckets = new Map();
-      for (const it of filtered) {
-        const key = it.sectionTitle || 'Trechos selecionados';
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(it);
-      }
-      const multipleSections = buckets.size > 1 || (buckets.size === 1 && !buckets.has('Trechos selecionados'));
-
-      for (const [secTitle, list] of buckets.entries()) {
-        if (multipleSections) {
-          if (isMd) lines.push('## ' + secTitle);
-          else lines.push(secTitle.toUpperCase());
+    if (!filtered.length) {
+      lines.push('Nenhuma marcação corresponde aos filtros selecionados.');
+    } else if (opts.groupBy === 'flow') {
+      for (const g of groups) {
+        if (g.showHeadingInText) {
+          if (isMd) lines.push('## ' + g.title);
+          else lines.push(g.title.toUpperCase());
           lines.push('');
         }
-        let paragraph = [];
-        let lastPage = null;
-        const flushPara = () => {
-          if (!paragraph.length) return;
-          lines.push(paragraph.join(' '));
-          lines.push('');
-          paragraph = [];
-        };
-
-        for (const it of list) {
-          if (it.kind === 'note') {
-            flushPara();
-            const loc = formatLocationLabel(it, isEpub, opts.includePages);
-            lines.push((isMd ? '> **Nota' : '[Nota') + (loc ? ' (' + loc + ')' : '') + (isMd ? ':** ' : ']: ') + it.text);
+        const blocks = buildFlowBlocks(g.items, isEpub, opts.includePages, opts.includeNotes);
+        for (const blk of blocks) {
+          if (blk.kind === 'note') {
+            lines.push((isMd ? '> **Nota' : '[Nota') + (blk.loc ? ' (' + blk.loc + ')' : '') + (isMd ? ':** ' : ']: ') + blk.text);
             lines.push('');
-            lastPage = it.page;
-            continue;
-          }
-          if (it.kind === 'bookmark') continue;
-
-          if (lastPage !== null && it.page - lastPage > 2 && paragraph.length >= 2) {
-            flushPara();
-          }
-          const loc = formatLocationLabel(it, isEpub, opts.includePages);
-          let sentence = it.text;
-          if (!/[.!?…]["”’')\]]*$/.test(sentence)) sentence += '.';
-          if (loc) sentence += ' (' + loc + ')';
-          paragraph.push(sentence);
-          if (opts.includeNotes && it.note) {
-            flushPara();
-            lines.push((isMd ? '> **Nota:** ' : 'Nota: ') + it.note);
+          } else {
+            lines.push(blk.parts.map(pt => pt.sentence).join(' '));
             lines.push('');
-          } else if (paragraph.length >= 4) {
-            flushPara();
           }
-          lastPage = it.page;
         }
-        flushPara();
-      }
-    } else if (opts.groupBy === 'page') {
-      const buckets = new Map();
-      for (const it of filtered) {
-        const key = it.page > 0 ? (isEpub ? 'Seção ' + it.page : 'Página ' + it.page) : 'Sem página';
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(it);
-      }
-      for (const [pgLabel, list] of buckets.entries()) {
-        const sec = list.find(x => x.sectionTitle)?.sectionTitle;
-        const heading = sec ? pgLabel + ' — ' + sec : pgLabel;
-        if (isMd) lines.push('## ' + heading);
-        else lines.push('[' + heading + ']');
-        for (const it of list) pushItemBullet(it);
-        lines.push('');
-      }
-    } else if (opts.groupBy === 'color') {
-      const orderKeys = ['yellow', 'green', 'blue', 'red', 'other', 'note'];
-      const buckets = new Map();
-      for (const k of orderKeys) buckets.set(k, []);
-      for (const it of filtered) {
-        const k = it.kind === 'note' ? 'note' : (buckets.has(it.colorKey) ? it.colorKey : 'other');
-        buckets.get(k).push(it);
-      }
-      for (const k of orderKeys) {
-        const list = buckets.get(k);
-        if (!list.length) continue;
-        const label = COLOR_META[k]?.label || 'Outros';
-        if (isMd) lines.push('## ' + label + ' (' + list.length + ')');
-        else lines.push('[' + label.toUpperCase() + ' - ' + list.length + ']');
-        for (const it of list) pushItemBullet(it);
-        lines.push('');
       }
     } else {
-      // Default: 'chapter'
-      const buckets = new Map();
-      for (const it of filtered) {
-        const key = it.sectionTitle || (extracted.outline?.length ? 'Início / Pré-textuais' : 'Marcações em ordem de leitura');
-        if (!buckets.has(key)) buckets.set(key, []);
-        buckets.get(key).push(it);
-      }
-      for (const [secTitle, list] of buckets.entries()) {
-        if (isMd) lines.push('## ' + secTitle);
-        else lines.push('[' + secTitle + ']');
-        for (const it of list) pushItemBullet(it);
+      for (const g of groups) {
+        if (isMd) lines.push('## ' + g.title);
+        else lines.push('[' + g.title + ']');
+        for (const it of g.items) pushItemBullet(it);
         lines.push('');
       }
     }
 
+    const html = opts.format === 'html'
+      ? buildLandingPageHtml(extracted, filtered, groups, { highlightCount, noteCount, pagesCovered: pagesSet.size, colorCounts }, opts)
+      : '';
+
     return {
       text: lines.join('\n').replace(/\n{3,}/g, '\n\n').trim() + '\n',
+      html,
       itemCount: filtered.length,
       highlightCount,
       noteCount,
@@ -792,7 +1066,8 @@
       .replace(/\s+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 72) || 'livro';
-    return 'resumo-' + base + '.' + (format === 'txt' ? 'txt' : 'md');
+    const ext = format === 'html' ? 'html' : ((format === 'txt' || format === 'text') ? 'txt' : 'md');
+    return 'resumo-' + base + '.' + ext;
   }
 
   let modalEl = null;
@@ -826,7 +1101,9 @@
     return false;
   }
 
-  async function exportSummaryFile(content, title, format) {
+  async function exportSummaryFile(built, title, format) {
+    const isHtml = format === 'html';
+    const content = isHtml ? (built.html || '') : (built.text || '');
     const defaultFileName = slugFileName(title, format);
     if (root.isElectron && typeof root.universalInvoke === 'function') {
       const res = await root.universalInvoke('save_summary_file', {
@@ -839,13 +1116,29 @@
       }
       return;
     }
-    const blob = new Blob([content], { type: format === 'txt' ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8' });
+    const mime = isHtml
+      ? 'text/html;charset=utf-8'
+      : ((format === 'txt' || format === 'text') ? 'text/plain;charset=utf-8' : 'text/markdown;charset=utf-8');
+    const blob = new Blob([content], { type: mime });
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
     a.download = defaultFileName;
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 1500);
     if (typeof root.showToast === 'function') root.showToast('Download do resumo iniciado.', 'success', 2600);
+  }
+
+  async function openSummaryInBrowser(html, title) {
+    const defaultFileName = slugFileName(title, 'html');
+    if (root.isElectron && typeof root.universalInvoke === 'function') {
+      await root.universalInvoke('open_summary_html', { html, defaultFileName });
+      if (typeof root.showToast === 'function') root.showToast('Landing Page aberta no navegador.', 'success', 2600);
+      return;
+    }
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    window.open(url, '_blank', 'noopener');
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
   }
 
   async function openBookSummary(bookOrId) {
@@ -888,6 +1181,7 @@
             <select id="sumFormat">
               <option value="markdown">Markdown (.md)</option>
               <option value="txt">Texto simples (.txt)</option>
+              <option value="html">Landing Page (.html)</option>
             </select>
           </label>
           <label class="sum-check"><input id="sumPages" type="checkbox" checked> Páginas</label>
@@ -897,9 +1191,11 @@
         <div class="summary-colors" id="sumColors"></div>
         <div class="summary-stats" id="sumStats">Extraindo marcações localmente...</div>
         <textarea id="summaryPreview" readonly spellcheck="false" placeholder="Carregando marcações..."></textarea>
+        <iframe id="summaryHtmlPreview" sandbox="allow-scripts" title="Prévia da Landing Page" hidden></iframe>
         <div class="summary-foot">
+          <button type="button" id="sumOpenBrowserBtn" hidden>Abrir no navegador</button>
           <button type="button" id="sumCopyBtn" class="sum-primary" disabled>Copiar resumo</button>
-          <button type="button" id="sumExportBtn" disabled>Salvar arquivo (.md / .txt)</button>
+          <button type="button" id="sumExportBtn" disabled>Salvar arquivo (.md)</button>
         </div>
       </div>`;
 
@@ -922,9 +1218,12 @@
       if (e.target === modalEl) destroyModal();
     });
 
+    const modalCard = modalEl.querySelector('.summary-modal');
     const statsEl = modalEl.querySelector('#sumStats');
     const previewEl = modalEl.querySelector('#summaryPreview');
+    const htmlFrameEl = modalEl.querySelector('#summaryHtmlPreview');
     const colorsEl = modalEl.querySelector('#sumColors');
+    const openBrowserBtn = modalEl.querySelector('#sumOpenBrowserBtn');
     const copyBtn = modalEl.querySelector('#sumCopyBtn');
     const exportBtn = modalEl.querySelector('#sumExportBtn');
     const groupSel = modalEl.querySelector('#sumGroup');
@@ -964,19 +1263,34 @@
 
     function refreshSummary() {
       if (!extracted) return;
+      const fmt = formatSel.value;
+      const isHtml = fmt === 'html';
       currentBuilt = buildBookSummary(extracted, {
         colorFilter,
         groupBy: groupSel.value,
-        format: formatSel.value,
+        format: fmt,
         includePages: pagesChk.checked,
         includeNotes: notesChk.checked,
         dedupe: dedupeChk.checked
       });
       renderColorButtons(currentBuilt.colorCounts);
       previewEl.value = currentBuilt.text;
+      previewEl.hidden = isHtml;
+      htmlFrameEl.hidden = !isHtml;
+      modalCard.classList.toggle('is-landing', isHtml);
+      if (isHtml) {
+        htmlFrameEl.srcdoc = currentBuilt.html || '';
+      } else {
+        htmlFrameEl.removeAttribute('srcdoc');
+      }
       const hasContent = currentBuilt.itemCount > 0;
       copyBtn.disabled = !hasContent;
       exportBtn.disabled = !hasContent;
+      openBrowserBtn.hidden = !isHtml;
+      openBrowserBtn.disabled = !hasContent;
+      exportBtn.textContent = isHtml
+        ? 'Salvar Landing Page (.html)'
+        : (fmt === 'txt' ? 'Salvar arquivo (.txt)' : 'Salvar arquivo (.md)');
       statsEl.textContent = hasContent
         ? `${currentBuilt.highlightCount} destaque(s) · ${currentBuilt.noteCount} nota(s) · ${currentBuilt.pagesCovered} ${extracted.book.format === 'epub' ? 'seção(ões)' : 'página(s)'}`
         : 'Nenhuma marcação encontrada neste livro ainda.';
@@ -987,8 +1301,11 @@
     pagesChk.onchange = refreshSummary;
     notesChk.onchange = refreshSummary;
     dedupeChk.onchange = refreshSummary;
+    openBrowserBtn.onclick = () => currentBuilt?.html && openSummaryInBrowser(currentBuilt.html, b.title).catch(e => {
+      if (typeof root.error === 'function') root.error(e);
+    });
     copyBtn.onclick = () => currentBuilt && copySummaryText(currentBuilt.text);
-    exportBtn.onclick = () => currentBuilt && exportSummaryFile(currentBuilt.text, b.title, formatSel.value).catch(e => {
+    exportBtn.onclick = () => currentBuilt && exportSummaryFile(currentBuilt, b.title, formatSel.value).catch(e => {
       if (typeof root.error === 'function') root.error(e);
     });
 
@@ -1019,6 +1336,7 @@
     extractPdfOutline,
     extractBookAnnotations,
     buildBookSummary,
+    buildLandingPageHtml,
     slugFileName,
     openBookSummary,
     closeSummaryModal
