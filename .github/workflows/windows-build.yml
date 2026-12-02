@@ -1,19 +1,13 @@
 name: BookOS Windows build
 on:
   push:
-    branches: [executavel_v1, main]
+    branches: [main]
     paths:
       - 'frontend/**'
       - 'electron/**'
       - 'package.json'
       - '.github/workflows/windows-build.yml'
   workflow_dispatch:
-    inputs:
-      publish:
-        description: 'Publicar release no repositório de atualizações'
-        type: boolean
-        required: true
-        default: false
 
 permissions:
   contents: write
