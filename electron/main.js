@@ -244,9 +244,16 @@ function getAppDataDir() {
 
 function getDefaultBooksFolder() {
   const home = process.env.USERPROFILE || process.env.HOME || 'C:\\Users\\user';
-  const defaultPath = path.join(home, 'Downloads', 'Livros PDF');
-  if (fs.existsSync(defaultPath)) {
-    return defaultPath;
+  const candidates = [
+    path.join(home, 'Downloads', 'Pessoal', 'Livros PDF'),
+    path.join(home, 'Downloads', 'Livros PDF')
+  ];
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        return candidate;
+      }
+    } catch {}
   }
   return '';
 }
@@ -314,6 +321,19 @@ ipcMain.handle('watch_folder', async (event, { folderPath }) => {
     return false;
   }
   return startWatchingLibraryFolder(folderPath);
+});
+
+ipcMain.handle('check_paths_exist', async (event, { paths }) => {
+  const result = {};
+  for (const p of Array.isArray(paths) ? paths : []) {
+    if (!p || typeof p !== 'string') continue;
+    try {
+      result[p] = fs.existsSync(p);
+    } catch {
+      result[p] = false;
+    }
+  }
+  return result;
 });
 
 ipcMain.handle('read_binary_file', async (event, { filePath }) => {

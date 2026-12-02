@@ -81,15 +81,34 @@ function bookScore(b) {
            (Number(b.page) || 1);
 }
 
-function mergeBookRecords(a, b) {
+function choosePreferredPathRecord(a, b, livePathSet) {
+    const aNorm = a?.path ? normPath(a.path) : '';
+    const bNorm = b?.path ? normPath(b.path) : '';
+    if (livePathSet && livePathSet.size > 0) {
+        const aLive = aNorm ? livePathSet.has(aNorm) : false;
+        const bLive = bNorm ? livePathSet.has(bNorm) : false;
+        if (aLive !== bLive) return aLive ? a : b;
+    }
+    if (appConfig.library_folder) {
+        const aIn = aNorm ? isPathInsideFolder(aNorm, appConfig.library_folder) : false;
+        const bIn = bNorm ? isPathInsideFolder(bNorm, appConfig.library_folder) : false;
+        if (aIn !== bIn) return aIn ? a : b;
+    }
+    if (aNorm && !bNorm) return a;
+    if (bNorm && !aNorm) return b;
+    return bookScore(a) >= bookScore(b) ? a : b;
+}
+
+function mergeBookRecords(a, b, livePathSet = null) {
     const [primary, secondary] = bookScore(a) >= bookScore(b) ? [a, b] : [b, a];
+    const pathHolder = choosePreferredPathRecord(a, b, livePathSet);
     const merged = {
         ...secondary,
         ...primary,
-        path: primary.path || secondary.path,
-        size: primary.size || secondary.size,
-        lastModified: primary.lastModified || secondary.lastModified,
-        sourceKey: primary.sourceKey || secondary.sourceKey,
+        path: (pathHolder && pathHolder.path) || primary.path || secondary.path,
+        size: (pathHolder && pathHolder.path ? pathHolder.size : primary.size) || secondary.size,
+        lastModified: (pathHolder && pathHolder.path ? pathHolder.lastModified : primary.lastModified) || secondary.lastModified,
+        sourceKey: (pathHolder && pathHolder.path ? pathHolder.sourceKey : primary.sourceKey) || secondary.sourceKey,
         cover: primary.cover || secondary.cover,
         author: primary.author || secondary.author,
         total: Math.max(Number(primary.total) || 0, Number(secondary.total) || 0) || 1,
@@ -105,19 +124,82 @@ function mergeBookRecords(a, b) {
     return merged;
 }
 
-function deduplicateBooks() {
-    const byKey = new Map();
+async function collectLivePathSet(folderPath = null, filePathSet = null) {
+    const live = new Set();
+    if (filePathSet) {
+        for (const p of filePathSet) live.add(normPath(p));
+    }
+    const candidates = books
+        .map(b => b.path)
+        .filter(p => p && (!folderPath || !filePathSet || !isPathInsideFolder(p, folderPath)));
+    const unique = Array.from(new Set(candidates));
+    if (isTauri && unique.length > 0) {
+        try {
+            const res = await tauriInvoke('check_paths_exist', { paths: unique });
+            if (res && typeof res === 'object') {
+                for (const [rawPath, exists] of Object.entries(res)) {
+                    if (exists) live.add(normPath(rawPath));
+                }
+                return live;
+            }
+        } catch {}
+    }
+    if (!folderPath || !filePathSet) {
+        for (const p of unique) live.add(normPath(p));
+    }
+    return live;
+}
+
+function deduplicateBooks(livePathSet = null) {
+    // Passo 1: unificar registros com exatamente o mesmo caminho normalizado
+    const byPath = new Map();
+    const withoutPath = [];
     for (const b of books) {
-        const pKey = b.path ? 'p:' + normPath(b.path) : '';
-        const tKey = 't:' + (b.format || 'pdf') + ':' + normBookTitle(b.pdf?.name || b.title);
-        const key = pKey || tKey;
-        if (byKey.has(key)) {
-            byKey.set(key, mergeBookRecords(byKey.get(key), b));
+        if (b.path) {
+            const pKey = normPath(b.path);
+            if (byPath.has(pKey)) {
+                byPath.set(pKey, mergeBookRecords(byPath.get(pKey), b, livePathSet));
+            } else {
+                byPath.set(pKey, b);
+            }
         } else {
-            byKey.set(key, b);
+            withoutPath.push(b);
         }
     }
-    const deduped = Array.from(byKey.values());
+
+    // Passo 2: unificar registros sem caminho ou com caminho inexistente (ex: pasta movida)
+    // com o registro vivo correspondente de mesmo formato e título
+    const combined = [...byPath.values(), ...withoutPath];
+    const byTitle = new Map();
+    for (const b of combined) {
+        const tKey = (b.format || 'pdf') + ':' + normBookTitle(b.pdf?.name || b.title);
+        if (!byTitle.has(tKey)) byTitle.set(tKey, []);
+        byTitle.get(tKey).push(b);
+    }
+
+    const deduped = [];
+    for (const group of byTitle.values()) {
+        if (group.length === 1) {
+            deduped.push(group[0]);
+            continue;
+        }
+        if (livePathSet) {
+            const liveEntries = group.filter(b => b.path && livePathSet.has(normPath(b.path)));
+            const nonLiveEntries = group.filter(b => !b.path || !livePathSet.has(normPath(b.path)));
+            if (liveEntries.length === 0) {
+                deduped.push(group.reduce((acc, cur) => mergeBookRecords(acc, cur, livePathSet)));
+            } else {
+                let primaryLive = liveEntries[0];
+                for (const orphan of nonLiveEntries) {
+                    primaryLive = mergeBookRecords(primaryLive, orphan, livePathSet);
+                }
+                deduped.push(primaryLive, ...liveEntries.slice(1));
+            }
+        } else {
+            deduped.push(group.reduce((acc, cur) => mergeBookRecords(acc, cur, livePathSet)));
+        }
+    }
+
     const changed = deduped.length !== books.length;
     books = deduped;
     return changed;
@@ -154,12 +236,27 @@ async function nativeInit() {
     if (!isTauri) return false;
     try {
         const loaded = await tauriInvoke('load_app_data');
+        let initialLiveSet = null;
         if (loaded && typeof loaded === 'object') {
             appConfig = {
                 library_folder: loaded.library_folder || null,
                 ignored_paths: Array.isArray(loaded.ignored_paths) ? loaded.ignored_paths.map(normPath).filter(Boolean) : [],
                 books: Array.isArray(loaded.books) ? loaded.books : []
             };
+            const prePaths = Array.from(new Set([
+                ...books.map(b => b.path).filter(Boolean),
+                ...(Array.isArray(loaded.books) ? loaded.books.map(b => b.path).filter(Boolean) : [])
+            ]));
+            if (prePaths.length > 0) {
+                try {
+                    const existsMap = await tauriInvoke('check_paths_exist', { paths: prePaths });
+                    if (existsMap && typeof existsMap === 'object') {
+                        initialLiveSet = new Set(
+                            Object.entries(existsMap).filter(([, ok]) => !!ok).map(([p]) => normPath(p))
+                        );
+                    }
+                } catch {}
+            }
             if (Array.isArray(loaded.books) && loaded.books.length > 0) {
                 if (books.length === 0) {
                     books = loaded.books;
@@ -171,7 +268,7 @@ async function nativeInit() {
                             ((lb.format || 'pdf') === (b.format || 'pdf') && normBookTitle(lb.pdf?.name || lb.title) === normBookTitle(b.pdf?.name || b.title))
                         );
                         if (existing) {
-                            const merged = mergeBookRecords(existing, lb);
+                            const merged = mergeBookRecords(existing, lb, initialLiveSet);
                             Object.assign(existing, merged);
                         } else {
                             books.push(lb);
@@ -181,29 +278,35 @@ async function nativeInit() {
             }
         }
 
-        const dedupedOnLoad = deduplicateBooks();
+        if (!initialLiveSet) initialLiveSet = await collectLivePathSet();
+        const dedupedOnLoad = deduplicateBooks(initialLiveSet);
         for (const b of books) {
             hydrateBook(b);
         }
 
-        // Pasta padrão prioritária do AGENTS.md
-        if (!appConfig.library_folder) {
+        let folderExists = false;
+        if (appConfig.library_folder) {
+            try {
+                const check = await tauriInvoke('check_paths_exist', { paths: [appConfig.library_folder] });
+                folderExists = check && typeof check === 'object' ? !!check[appConfig.library_folder] : true;
+            } catch {
+                folderExists = true;
+            }
+        }
+
+        // Pasta padrão caso nenhuma exista ou a pasta anterior tenha sido movida
+        if (!appConfig.library_folder || !folderExists) {
             const defFolder = await tauriInvoke('get_default_books_folder');
             if (defFolder) {
                 appConfig.library_folder = defFolder;
                 await nativeSaveConfig();
+                folderExists = true;
             }
         }
         
-        // Se temos pasta vinculada, escanear silenciosamente e associar livros existentes
-        if (appConfig.library_folder) {
+        // Se temos pasta vinculada válida, escanear e iniciar monitoramento em tempo real
+        if (appConfig.library_folder && folderExists) {
             await nativeScanAndSync(appConfig.library_folder);
-        } else {
-            const defFolder = await tauriInvoke('get_default_books_folder');
-            if (defFolder) {
-                appConfig.library_folder = defFolder;
-                await nativeScanAndSync(defFolder);
-            }
         }
         if (dedupedOnLoad) {
             await nativeSaveConfig();
@@ -336,9 +439,13 @@ async function runReconcileLibraryWithFiles(folderPath, files, { fromWatcher = f
         books = keptBooks;
     }
 
-    // 1. Tentar associar livros já existentes no BookOS (sem path) aos arquivos da pasta física
+    const livePathSet = await collectLivePathSet(folderPath, filePathSet);
+
+    // 1. Re-vincular livros sem caminho OU cujo caminho antigo não existe mais (ex: pasta movida)
     for (const b of books) {
-        if (!b.path) {
+        const bNormPath = b.path ? normPath(b.path) : '';
+        const isDeadOrMissingPath = !bNormPath || !livePathSet.has(bNormPath);
+        if (isDeadOrMissingPath) {
             const bTitle = normalize(b.pdf?.name || b.title);
             const matches = fileList.filter(f => !ignoredSet.has(normPath(f.path)) && f.format === b.format && normalize(f.name) === bTitle);
             const match = matches.length === 1 ? matches[0] : null;
@@ -346,7 +453,9 @@ async function runReconcileLibraryWithFiles(folderPath, files, { fromWatcher = f
                 b.path = match.path;
                 b.size = match.size;
                 b.lastModified = match.last_modified;
+                b.sourceKey = match.path + '|' + match.size + '|' + match.last_modified;
                 hydrateBook(b);
+                livePathSet.add(normPath(match.path));
                 linked++;
             }
         }
@@ -360,8 +469,9 @@ async function runReconcileLibraryWithFiles(folderPath, files, { fromWatcher = f
         const fNorm = normalize(f.name);
         let existing = books.find(b => b.path && normPath(b.path) === fNormPath);
         if (!existing) {
-            const titleMatches = books.filter(b => !b.path && b.format === f.format && normalize(b.pdf?.name || b.title) === fNorm);
-            if (titleMatches.length === 1 && fileList.filter(x => x.format === f.format && normalize(x.name) === fNorm).length === 1) {
+            const titleMatches = books.filter(b => (!b.path || !livePathSet.has(normPath(b.path))) && b.format === f.format && normalize(b.pdf?.name || b.title) === fNorm);
+            if (titleMatches.length >= 1 && fileList.filter(x => x.format === f.format && normalize(x.name) === fNorm).length === 1) {
+                titleMatches.sort((a, b) => bookScore(b) - bookScore(a));
                 existing = titleMatches[0];
             }
         }
@@ -385,13 +495,16 @@ async function runReconcileLibraryWithFiles(folderPath, files, { fromWatcher = f
             };
             hydrateBook(newBook);
             books.push(newBook);
+            livePathSet.add(fNormPath);
             added++;
             generateCoverSilently(newBook);
-        } else if (!existing.path) {
+        } else if (!existing.path || normPath(existing.path) !== fNormPath) {
             existing.path = f.path;
             existing.size = f.size;
             existing.lastModified = f.last_modified;
+            existing.sourceKey = f.path + '|' + f.size + '|' + f.last_modified;
             hydrateBook(existing);
+            livePathSet.add(fNormPath);
             linked++;
         } else if (existing.size !== f.size || Math.abs((existing.lastModified || 0) - f.last_modified) > 1000) {
             existing.size = f.size;
@@ -401,7 +514,7 @@ async function runReconcileLibraryWithFiles(folderPath, files, { fromWatcher = f
         }
     }
 
-    const deduped = deduplicateBooks();
+    const deduped = deduplicateBooks(livePathSet);
 
     // Garantir que todos os livros sem capa tenham capa gerada
     for (const b of books) {
