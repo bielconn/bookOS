@@ -1,38 +1,80 @@
 # BookOS
 
-Leitor de PDF e EPUB para Windows, com biblioteca 3D, foco de linha e um caderno para guardar marcações, anotações e resumos.
+**BookOS é um aplicativo desktop para Windows que reúne sua biblioteca de livros digitais, leitura de PDF e EPUB e ferramentas para organizar suas anotações.**
 
-[Baixar o instalador em Releases](https://github.com/bielconn/bookOS/releases/latest)
+[Baixar a versão mais recente](https://github.com/bielconn/bookOS/releases/latest) · [Reportar um problema](https://github.com/bielconn/bookOS/issues) · [Ver versões](https://github.com/bielconn/bookOS/releases)
 
-## Por dentro do BookOS
+## Visão geral
 
-### Biblioteca 3D
+O BookOS foi desenvolvido para tornar a leitura digital mais organizada: os livros ficam reunidos em uma biblioteca visual e as ferramentas de leitura e consulta ficam no mesmo aplicativo.
 
-Navegue pelas capas e retome a leitura de onde parou.
+### Biblioteca visual
+
+Explore seus livros por capas e retome a leitura.
 
 ![Captura da estante 3D do BookOS com livros na biblioteca](docs/images/biblioteca-3d.jpg)
 
-### Leitura e Meu caderno
+### Leitor e Caderno
 
-**Leia sem perder a linha.** A linha sob o cursor fica vermelha para guiar seu olhar. Se você desviar a atenção, fica mais fácil encontrar onde parou e retomar a leitura no seu ritmo.
+O foco de leitura destaca em vermelho a linha sob o cursor para ajudar a acompanhar o texto. O Caderno reúne anotações, resumos e páginas salvas para consulta durante a leitura.
 
-Use o Caderno para consultar anotações, resumos e páginas salvas sem sair do livro.
+![Demonstração do foco de leitura no PDF com o Caderno aberto na lateral](docs/images/foco-de-leitura.gif)
 
-![O cursor passa pelas linhas do PDF e a linha sob o cursor fica vermelha, com o Caderno aberto na lateral](docs/images/foco-de-leitura.gif)
+*Demonstração com um livro de exemplo.*
 
-*Demonstração animada do foco de leitura com um livro de exemplo.*
+### Recursos documentados
 
-**O que a pesquisa mostrou.** Algumas réguas digitais ajudaram leitores com dislexia a ler mais rápido. Em um estudo com destaque sob o cursor, mais parecido com o BookOS, a velocidade foi semelhante à do texto sem destaque. [Niklaus et al. (2023)](https://doi.org/10.1145/3544548.3581367) · [Vatány et al. (2026)](https://doi.org/10.34314/8j37se94)
+- Biblioteca visual em 3D.
+- Leitura de arquivos PDF e EPUB.
+- Ferramenta de foco de leitura por linha.
+- Caderno para consultar anotações, resumos e páginas salvas.
+- Escolha da pasta de livros ou adição de livros à biblioteca.
+- Instalador para Windows.
 
-## Comece a ler
+## Instalação
 
-1. Em **Assets** na página da Release, baixe e abra o arquivo **BookOS-Setup**.
-2. Na biblioteca, use **Adicionar livros** ou **Vincular pasta de livros** para montar sua coleção.
+1. Abra a página de [Releases](https://github.com/bielconn/bookOS/releases).
+2. Entre na versão mais recente publicada.
+3. Em **Assets**, baixe o instalador do BookOS para Windows.
+4. Execute o instalador e abra o aplicativo.
+5. Na primeira utilização, use **Adicionar livros** ou **Vincular pasta de livros** para escolher sua coleção.
 
-## Sugestões e contribuições
-
-Abra uma [issue](https://github.com/bielconn/bookOS/issues) para relatar um erro ou sugerir uma melhoria. Se tiver uma alteração pronta, envie um [pull request](https://github.com/bielconn/bookOS/pulls).
+> Use uma versão marcada como publicada. Versões em rascunho não são releases destinadas à instalação pública.
 
 ## Desenvolvimento
 
-Na raiz do projeto, rode `npm install` e `npm start`. O BookOS usa Electron e inclui as bibliotecas de leitura para funcionar offline. Use `npm run build` para gerar o instalador Windows em `dist/`.
+### Requisitos
+
+- Windows (o fluxo de build automatizado deste repositório utiliza Windows).
+- Node.js 22.
+- npm.
+
+### Executar localmente
+
+Clone o repositório e instale as dependências:
+
+```bash
+git clone https://github.com/bielconn/bookOS.git
+cd bookOS
+npm install
+npm start
+```
+
+### Gerar o instalador
+
+```bash
+npm run build
+```
+
+O script de build configura os recursos do aplicativo e executa o Electron Builder. Os artefatos são gerados na pasta `dist/`.
+
+## Como contribuir
+
+Sugestões, relatos de bugs e propostas de melhoria são bem-vindos. Antes de começar uma alteração, consulte [CONTRIBUTING.md](CONTRIBUTING.md) e verifique se já existe uma issue relacionada.
+
+- [Abrir uma issue](https://github.com/bielconn/bookOS/issues)
+- [Consultar pull requests](https://github.com/bielconn/bookOS/pulls)
+
+## Licença e uso do código
+
+**Este repositório ainda não contém um arquivo de licença.** A publicação do código no GitHub permite sua visualização, mas não concede automaticamente permissão para reutilizar, modificar ou distribuir o software. Consulte o mantenedor antes de incorporar o código a outro projeto.
